@@ -36,6 +36,8 @@ const fake = {
   seq: 0, tokenCounter: 0, revokeRefresh: false,
   // Fallos transitorios de Google: cuántas renovaciones de token o lecturas de un evento responden 503.
   failRefresh: 0, failEventGet: 0,
+  // Proyecto de Google Cloud mal preparado: API de Calendar sin activar o secreto de cliente rechazado.
+  calendarApiDisabled: false, rejectClient: false,
 };
 function account(sub: string, email: string, calendars: FakeAccount["calendars"]) {
   const created: FakeAccount = { sub, email, calendars, events: new Map(calendars.map(c => [c.id, new Map()])) };
@@ -70,7 +72,7 @@ function handleFake(method: string, url: URL, headers: IncomingMessage["headers"
   const path = url.pathname;
   if (path === "/token" && method === "POST") {
     const form = new URLSearchParams(body);
-    if (form.get("client_id") !== CLIENT_ID || form.get("client_secret") !== CLIENT_SECRET) return [401, { error: "invalid_client" }];
+    if (fake.rejectClient || form.get("client_id") !== CLIENT_ID || form.get("client_secret") !== CLIENT_SECRET) return [401, { error: "invalid_client", error_description: "Unauthorized" }];
     if (form.get("grant_type") === "authorization_code") {
       const grant = fake.codes.get(form.get("code") ?? "");
       fake.codes.delete(form.get("code") ?? "");
@@ -87,6 +89,9 @@ function handleFake(method: string, url: URL, headers: IncomingMessage["headers"
   const owner = fake.accounts.get(fake.access.get(bearer) ?? "");
   if (!owner) return [401, { error: { code: 401, message: "Invalid Credentials" } }];
   if (path === "/userinfo") return [200, { sub: owner.sub, email: owner.email }];
+  if (fake.calendarApiDisabled && path.startsWith("/calendar/v3/")) {
+    return [403, { error: { code: 403, status: "PERMISSION_DENIED", message: "Google Calendar API has not been used in project 123456789 before or it is disabled. Enable it by visiting the console then retry." } }];
+  }
   if (path === "/calendar/v3/users/me/calendarList") return [200, { items: owner.calendars }];
   if (path === "/calendar/v3/channels/stop" && method === "POST") { fake.stopped.push(JSON.parse(body).id); return [204, ""]; }
   const match = /^\/calendar\/v3\/calendars\/([^/]+)\/events(?:\/([^/]+))?$/.exec(path);
@@ -275,7 +280,7 @@ test("2. OAuth con PKCE y estado de un solo uso: cada intento inválido redirige
   const tampered = await call(api.googleStart, { cookie: ana.cookie, body: {} });
   const grant = consent(tampered.body.authUrl, "sub-ana");
   fake.codes.get(grant.code)!.challenge = "desafio-de-otra-peticion";
-  assert.equal(await status(ana.cookie + "; " + tampered.setCookie.split(";")[0], "code=" + grant.code + "&state=" + grant.state), "error");
+  assert.equal(await status(ana.cookie + "; " + tampered.setCookie.split(";")[0], "code=" + grant.code + "&state=" + grant.state), "oauth_code_invalid");
   assert.equal((await ctx.db.query(`SELECT 1 FROM calendar_connections`)).length, 0);
 });
 
@@ -895,4 +900,20 @@ test("20. reconectar tras conservar: las copias se reenlazan sin duplicarse y no
   const pushed = await call(api.agendaUpdate, { cookie: ana.cookie, method: "PATCH", params: { id: pinned.id }, body: { title: "Reenlazado y editado", baseEtag: relinked.externalEtag } });
   assert.equal(pushed.status, 200, JSON.stringify(pushed.body));
   assert.equal(personal.events.get(calendar)!.get(pinned.external_id)!.summary, "Reenlazado y editado");
+});
+
+test("21. un proyecto de Google mal preparado se explica con su causa, no con un error genérico", async () => {
+  const status = async () => new URL((await connect(bea, "sub-bea")).response.headers.get("location")!).searchParams.get("status");
+  // API de Calendar sin activar: Google deja autorizar, pero rechaza la lista de calendarios.
+  fake.calendarApiDisabled = true;
+  assert.equal(await status(), "calendar_api_disabled");
+  fake.calendarApiDisabled = false;
+  // Secreto de cliente mal copiado en el servidor.
+  fake.rejectClient = true;
+  assert.equal(await status(), "google_client_invalid");
+  fake.rejectClient = false;
+  // Ningún intento fallido deja una conexión a medias, y el detalle de Google no viaja al navegador.
+  assert.deepEqual(await connectors(bea).then(s => [s.connections, s.sources]), [[], []]);
+  assert.equal(await status(), "connected");
+  assert.equal((await connectors(bea)).connections.length, 1);
 });
