@@ -259,6 +259,7 @@ async function maybeStartWatch(
   request: Request,
 ) {
   const { config, client } = connectorFor(ctx, request);
+  if (!source.selected) return;
   if (!isPublicHttpsUrl(config.webhookUrl)) return;
   if (!(await isWatchFlagEnabled(ctx, user.role))) return;
   if (source.watchChannelId && source.watchExpiry && Date.parse(source.watchExpiry) > ctx.now().getTime() + 86_400_000) return;
@@ -292,9 +293,14 @@ async function bestEffortStopWatch(ctx: AppContext, source: SourceRecord, tokens
   try {
     await client.stopWatch(tokens, source.watchChannelId, source.watchResourceId);
   } catch { /* El canal caducará automáticamente en Google. */ }
+  await clearWatch(ctx, source.id);
+}
+
+async function clearWatch(ctx: AppContext, sourceId: string) {
   await ctx.db.query(
-    `UPDATE calendar_sources SET watch_channel_id = NULL, watch_resource_id = NULL, watch_token_hash = NULL, watch_expiry = NULL, updated_at = $2 WHERE id = $1`,
-    [source.id, ctx.now().toISOString()],
+    `UPDATE calendar_sources SET watch_channel_id = NULL, watch_resource_id = NULL, watch_token_hash = NULL, watch_expiry = NULL, updated_at = $2
+     WHERE id = $1 AND watch_channel_id IS NOT NULL`,
+    [sourceId, ctx.now().toISOString()],
   );
 }
 
@@ -502,6 +508,9 @@ export async function updateSourceSettings(ctx: AppContext, user: AppUser, sourc
         await bestEffortStopWatch(ctx, updated, tokens, request);
       } catch { /* No bloquea desactivar el calendario. */ }
     }
+    // Si no se pudo avisar a Google (token sin refrescar, red), el canal se olvida igualmente aquí:
+    // sus avisos dejan de autenticarse y caduca solo en Google.
+    await clearWatch(ctx, updated.id);
   }
 
   const fresh = await ctx.db.query<Row>(`SELECT ${SOURCE_COLUMNS} FROM calendar_sources WHERE id = $1 AND user_id = $2`, [sourceId, user.id]);
@@ -538,10 +547,13 @@ export async function disconnectConnection(
       );
     } else {
       await tx.query(
+        // El id externo se conserva: al reconectar, la primera lectura reenlaza estas copias en vez de duplicarlas.
+        // external_updated_at pasa a guardar el momento de la desconexión, para distinguir después una copia intacta
+        // de una editada aquí (updated_at posterior).
         `UPDATE agenda_items SET source_id = NULL, source_provider = 'local', source_name = NULL,
-           external_id = NULL, external_etag = NULL, external_updated_at = NULL, sync_status = 'synced', sync_error = NULL, conflict_remote_json = NULL
+           external_etag = NULL, external_updated_at = $3, sync_status = 'synced', sync_error = NULL, conflict_remote_json = NULL
          WHERE user_id = $1 AND source_id IN (SELECT id FROM calendar_sources WHERE connection_id = $2)`,
-        [userId, connectionId],
+        [userId, connectionId, ctx.now().toISOString()],
       );
     }
     await tx.query(`DELETE FROM calendar_connections WHERE id = $1 AND user_id = $2`, [connectionId, userId]);
@@ -593,14 +605,33 @@ async function syncSourceRecord(
 
     const stats = await ctx.db.transaction(async tx => {
       const rules = await listRulesForSync(tx, user.id);
-      const existingRows = await tx.query<AgendaRow>(
-        `SELECT ${SYNC_ITEM_COLS} FROM agenda_items WHERE user_id = $1 AND source_id = $2 FOR UPDATE`,
-        [user.id, source.id],
+      // Además de las filas del calendario se bloquean las copias conservadas al desconectar (sin origen, con id
+      // externo) de los eventos que trae esta lectura: se reenlazan en lugar de duplicarse. Todo en una sola
+      // sentencia y en el mismo orden que applyRulesToItems, para no cruzar bloqueos con otras transacciones.
+      const pulledIds = JSON.stringify(pull.changes.filter(c => !c.deleted).map(c => c.externalId));
+      const lockedRows = await tx.query<AgendaRow>(
+        `SELECT ${SYNC_ITEM_COLS}, updated_at FROM agenda_items
+         WHERE user_id = $1 AND (source_id = $2
+           OR (source_id IS NULL AND external_id IN (SELECT jsonb_array_elements_text($3::jsonb))))
+         ORDER BY created_at, id FOR UPDATE`,
+        [user.id, source.id, pulledIds],
       );
+      type Detached = CalendarItem & { rowId: string; editedSinceDetach: boolean };
       const byExternal = new Map<string, CalendarItem & { rowId: string }>();
-      for (const row of existingRows) {
+      const detached = new Map<string, Detached[]>();
+      for (const row of lockedRows) {
         const mapped = mapAgendaItemRow(row);
-        if (mapped.externalId) byExternal.set(mapped.externalId, { ...mapped, rowId: mapped.id });
+        if (row.source_id) {
+          if (mapped.externalId) byExternal.set(mapped.externalId, { ...mapped, rowId: mapped.id });
+          continue;
+        }
+        // Al desconectar, external_updated_at guarda el momento de la desconexión: una edición posterior lo supera.
+        const detachedAt = row.external_updated_at ? Date.parse(isoTime(row.external_updated_at)) : NaN;
+        const editedSinceDetach = !(Date.parse(isoTime(row.updated_at)) <= detachedAt);
+        const externalId = String(row.external_id);
+        const list = detached.get(externalId) ?? [];
+        list.push({ ...mapped, rowId: mapped.id, editedSinceDetach });
+        detached.set(externalId, list);
       }
 
       let created = 0, updated = 0, deleted = 0, conflicts = 0;
@@ -638,20 +669,50 @@ async function syncSourceRecord(
           continue;
         }
 
+        // Sin fila enlazada, una copia conservada del mismo evento se adopta: conserva su categoría y su estado.
+        const adopted = existing ? undefined : detached.get(change.externalId)?.shift();
         const title = change.title ?? "(Sin título)";
         const kind = change.kind ?? "event";
-        const certainty = change.certainty ?? "confirmed";
+        const remoteCertainty = change.certainty ?? "confirmed";
+        // Google no distingue «sin definir» de «confirmado»: el eco de un envío propio no pisa esa elección local.
+        const certainty = (existing ?? adopted)?.certainty === "unknown" && remoteCertainty === "confirmed" ? "unknown" : remoteCertainty;
         const schedule = change.schedule ?? null;
         const cat = resolveSyncedCategory(
-          existing,
-          { title, categoryId: existing?.categoryId ?? null, categoryLocked: existing?.categoryLocked ?? false, sourceProvider: "google", sourceName: source.name },
+          existing ?? adopted,
+          {
+            title, categoryId: (existing ?? adopted)?.categoryId ?? null, categoryLocked: (existing ?? adopted)?.categoryLocked ?? false,
+            sourceProvider: "google", sourceName: source.name,
+          },
           rules,
           source.defaultCategoryId,
         );
         const attendeesJson = change.attendees?.length ? JSON.stringify(change.attendees) : null;
 
-        if (existing) {
-          const changed = existing.title !== title
+        // Una copia que se editó aquí mientras estaba desconectada y ya no coincide con Google no se pisa:
+        // se reenlaza en conflicto, con la versión de Google al lado, y decide la persona.
+        const sameAsRemote = adopted && adopted.title === title && adopted.kind === kind && sameValue(adopted.schedule, schedule)
+          && (adopted.certainty === remoteCertainty || (adopted.certainty === "unknown" && remoteCertainty === "confirmed"));
+        if (adopted && adopted.editedSinceDetach && !sameAsRemote) {
+          const snap = remoteChangeToSnapshot(change);
+          await tx.query(
+            `UPDATE agenda_items SET source_provider = 'google', source_id = $3, source_name = $4, external_etag = $5,
+               external_updated_at = $6, sync_status = 'conflict', sync_error = $7, conflict_remote_json = $8,
+               attendees_json = $9, updated_at = $10
+             WHERE id = $1 AND user_id = $2`,
+            [
+              adopted.rowId, user.id, source.id, source.name, change.externalEtag, change.externalUpdatedAt,
+              "Conflicto: lo cambiaste aquí mientras el calendario estaba desconectado.",
+              snap ? JSON.stringify(snap) : null, attendeesJson, nowIso,
+            ],
+          );
+          conflicts += 1;
+          continue;
+        }
+
+        const target = existing ?? adopted;
+        if (target) {
+          const changed = !existing
+            || existing.title !== title
             || existing.kind !== kind
             || existing.certainty !== certainty
             || !sameValue(existing.schedule, schedule)
@@ -663,13 +724,14 @@ async function syncSourceRecord(
             `UPDATE agenda_items SET title = $3, kind = $4, certainty = $5, category_id = $6, category_locked = $7,
                source_name = $8, external_etag = $9, external_updated_at = $10, sync_status = 'synced', sync_error = NULL,
                conflict_remote_json = NULL, attendees_json = $11, schedule_precision = $12, schedule_start = $13,
-               schedule_end = $14, schedule_zone = $15, schedule_end_exclusive = $16, updated_at = $17
+               schedule_end = $14, schedule_zone = $15, schedule_end_exclusive = $16, updated_at = $17,
+               source_provider = 'google', source_id = $18
              WHERE id = $1 AND user_id = $2`,
             [
-              existing.rowId, user.id, title, kind, certainty, cat.categoryId, cat.categoryLocked,
+              target.rowId, user.id, title, kind, certainty, cat.categoryId, cat.categoryLocked,
               source.name, change.externalEtag, change.externalUpdatedAt, attendeesJson,
               schedule?.precision ?? null, schedule?.start ?? null, schedule?.end ?? null,
-              schedule?.timeZone ?? null, schedule ? schedule.endExclusive : null, nowIso,
+              schedule?.timeZone ?? null, schedule ? schedule.endExclusive : null, nowIso, source.id,
             ],
           );
           if (changed) updated += 1;
@@ -764,7 +826,7 @@ export async function syncUserSources(ctx: AppContext, user: AppUser, sourceId: 
     : await ctx.db.query<Row>(
       `SELECT s.*, c.provider AS conn_provider FROM calendar_sources s
        JOIN calendar_connections c ON c.id = s.connection_id
-       WHERE s.user_id = $1 AND s.selected = TRUE AND c.status = 'active' ORDER BY s.is_primary DESC, s.id`,
+       WHERE s.user_id = $1 AND s.selected = TRUE AND c.status <> 'revoked' ORDER BY s.is_primary DESC, s.id`,
       [user.id],
     );
 
@@ -836,6 +898,21 @@ export async function prepareExternalCreate(
   };
 }
 
+// El cliente dice sobre qué versión de Google hizo el cambio. Si el servidor ya tiene otra más nueva (la trajo un
+// webhook, otra pestaña u otro dispositivo), enviar el cambio pisaría en silencio lo que cambió en Google: el
+// If-Match saldría con el etag nuevo y Google lo aceptaría. Se corta antes y se devuelve la versión actual.
+function assertFreshBase(base: CalendarItem, baseEtag: string | null | undefined, action: "editar" | "borrar") {
+  if (!baseEtag || !base.externalEtag || baseEtag === base.externalEtag) return;
+  throw new HttpError(
+    409,
+    action === "editar"
+      ? "Este evento cambió en Google Calendar después de cargarlo aquí. Ya ves la versión actual: repite el cambio sobre ella."
+      : "Este evento cambió en Google Calendar después de cargarlo aquí. Ya ves la versión actual: bórralo de nuevo si sigue sobrando.",
+    "sync_stale",
+    { item: base },
+  );
+}
+
 function remoteFieldsChanged(base: CalendarItem, next: CalendarItem) {
   return base.title !== next.title
     || base.certainty !== next.certainty
@@ -848,6 +925,7 @@ export async function pushExternalUpdate(
   base: CalendarItem,
   next: CalendarItem,
   request: Request,
+  baseEtag?: string | null,
 ): Promise<{
   externalEtag?: string | null;
   externalUpdatedAt?: string | null;
@@ -855,6 +933,7 @@ export async function pushExternalUpdate(
 } | null> {
   if (!base.sourceId || !base.externalId || base.sourceProvider === "local") return null;
   if (!remoteFieldsChanged(base, next)) return null;
+  assertFreshBase(base, baseEtag, "editar");
 
   const { source, tokens, client } = await loadWritableSource(ctx, userId, base.sourceId, request);
   const startedAt = Date.now();
@@ -910,8 +989,9 @@ export async function pushExternalUpdate(
   };
 }
 
-export async function pushExternalDelete(ctx: AppContext, userId: string, base: CalendarItem, request: Request): Promise<void> {
+export async function pushExternalDelete(ctx: AppContext, userId: string, base: CalendarItem, request: Request, baseEtag?: string | null): Promise<void> {
   if (!base.sourceId || !base.externalId || base.sourceProvider === "local") return;
+  assertFreshBase(base, baseEtag, "borrar");
   const { source, tokens, client } = await loadWritableSource(ctx, userId, base.sourceId, request);
   const startedAt = Date.now();
   const result = await client.pushDelete(tokens, source.externalId, base.externalId, base.externalEtag);
@@ -1053,6 +1133,8 @@ export async function handleGoogleWebhook(ctx: AppContext, request: Request) {
   if (resourceState === "sync") return { ok: true, synced: false };
 
   const source = mapSource(row, row.conn_provider as CalendarSourceView["provider"]);
+  // Un calendario desactivado no importa nada aunque su canal siga vivo en Google.
+  if (!source.selected) return { ok: true, ignored: true };
   const user: AppUser = {
     id: String(row.u_id),
     email: String(row.u_email),
@@ -1070,7 +1152,10 @@ export async function handleGoogleWebhook(ctx: AppContext, request: Request) {
     updatedAt: isoTime(row.u_updated_at),
   };
 
-  await syncSourceRecord(ctx, user, source, request, "webhook", { skipIfLocked: true });
+  const log = await syncSourceRecord(ctx, user, source, request, "webhook", { skipIfLocked: true });
+  // Con otra sincronización en curso el cambio que avisa Google puede no entrar en ella: un 503 hace
+  // que Google reintente el aviso con espera creciente en lugar de darlo por entregado.
+  if (!log) throw new HttpError(503, "Sincronización en curso. Reintenta el aviso.", "sync_in_progress");
   return { ok: true, synced: true };
 }
 

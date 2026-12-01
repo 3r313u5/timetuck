@@ -91,11 +91,29 @@ const replaceOne = (item: CalendarItem) => publish({ ...snapshot, items: snapsho
 async function showingConflict<T>(owner: string | null, operation: () => Promise<T>) {
   try { return await operation(); }
   catch (reason) {
-    const item = reason instanceof ApiError && reason.code === "sync_conflict" ? reason.data.item as CalendarItem | undefined : undefined;
+    // sync_stale trae la versión que el servidor ya había recibido de Google: se repinta para repetir el cambio sobre ella.
+    const item = reason instanceof ApiError && (reason.code === "sync_conflict" || reason.code === "sync_stale") ? reason.data.item as CalendarItem | undefined : undefined;
     if (item && owner === activeAccount() && owner === account) replaceOne(item);
     throw reason;
   }
 }
+// Un evento enlazado tarda lo que tarde Google. Un segundo clic mientras tanto repetiría el mismo envío sobre la
+// misma versión y acabaría en un conflicto falso, o en un evento duplicado al recrearlo. La repetición idéntica
+// espera el resultado del envío en curso; una acción distinta sobre el mismo evento avisa de que hay que esperar.
+const inFlight = new Map<string, { signature: string; result: Promise<unknown> }>();
+function once(id: string, signature: string, operation: () => Promise<unknown>): Promise<unknown> {
+  const running = inFlight.get(id);
+  if (running) {
+    return running.signature === signature ? running.result
+      : Promise.reject(new Error("Hay un cambio de este evento en curso. Espera a que termine y repítelo."));
+  }
+  const result = operation().finally(() => { inFlight.delete(id); });
+  inFlight.set(id, { signature, result });
+  return result;
+}
+// Versión de Google sobre la que se hizo el cambio. El servidor la compara con la suya para no pisar en silencio
+// un cambio remoto que esta pestaña todavía no había visto.
+const baseEtag = (item: CalendarItem) => item.sourceId && item.externalEtag ? item.externalEtag : null;
 // sourceId crea además el evento en ese calendario conectado. Sin él, el elemento vive solo en TimeTuck.
 export async function addItem(item: CalendarItem, sourceId?: string | null) {
   if (!remote()) return localTransaction(repo => repo.update(items => [...items, item]));
@@ -111,9 +129,14 @@ export async function changeItem(id: string, transform: (item: CalendarItem) => 
   const current = snapshot.items.find(i => i.id === id);
   if (!current) throw missing();
   const next = transform(current);
-  const body = diffCalendarItemPatch(current, next);
-  if (!Object.keys(body).length) return;
-  await showingConflict(activeAccount(), () => remoteCall<{ item: CalendarItem }>("/api/agenda/" + encodeURIComponent(id), { method: "PATCH", body }, data => replaceOne(data.item)));
+  const patch = diffCalendarItemPatch(current, next);
+  if (!Object.keys(patch).length) return;
+  const etag = baseEtag(current);
+  const body = etag ? { ...patch, baseEtag: etag } : patch;
+  const send = () => showingConflict(activeAccount(), () => remoteCall<{ item: CalendarItem }>("/api/agenda/" + encodeURIComponent(id), { method: "PATCH", body }, data => replaceOne(data.item)));
+  // Solo lo que viaja a Google (título, certeza, fecha) pasa por la guarda: estado y categoría son locales.
+  const reachesGoogle = !!current.sourceId && ("title" in patch || "certainty" in patch || "schedule" in patch);
+  await (reachesGoogle ? once(id, "PATCH " + JSON.stringify(patch), send) : send());
 }
 export async function removeItem(id: string) {
   if (!remote()) {
@@ -122,13 +145,16 @@ export async function removeItem(id: string) {
       return items.filter(i => i.id !== id);
     }));
   }
-  await showingConflict(activeAccount(), () => remoteCall("/api/agenda/" + encodeURIComponent(id), { method: "DELETE" },
+  const current = snapshot.items.find(i => i.id === id);
+  const etag = current ? baseEtag(current) : null;
+  const send = () => showingConflict(activeAccount(), () => remoteCall("/api/agenda/" + encodeURIComponent(id) + (etag ? "?baseEtag=" + encodeURIComponent(etag) : ""), { method: "DELETE" },
     () => publish({ ...snapshot, items: snapshot.items.filter(i => i.id !== id) })));
+  await (current?.sourceId ? once(id, "DELETE", send) : send());
 }
 export type ConflictResolution = "keep_remote" | "keep_local";
 export async function resolveConflict(id: string, resolution: ConflictResolution) {
-  await remoteCall<{ deleted: boolean; item: CalendarItem | null }>("/api/agenda/" + encodeURIComponent(id) + "/resolve-conflict", { body: { resolution } },
-    data => data.item ? replaceOne(data.item) : publish({ ...snapshot, items: snapshot.items.filter(i => i.id !== id) }));
+  await once(id, "RESOLVE " + resolution, () => remoteCall<{ deleted: boolean; item: CalendarItem | null }>("/api/agenda/" + encodeURIComponent(id) + "/resolve-conflict", { body: { resolution } },
+    data => data.item ? replaceOne(data.item) : publish({ ...snapshot, items: snapshot.items.filter(i => i.id !== id) })));
 }
 export async function replaceAgenda(items: CalendarItem[]) {
   if (!remote()) return localTransaction(repo => repo.replace(items));

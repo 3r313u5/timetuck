@@ -34,6 +34,8 @@ const fake = {
   syncTokens: new Set<string>(), watches: new Map<string, { calendar: string; token: string; address: string }>(), stopped: [] as string[],
   log: [] as { method: string; path: string; query: URLSearchParams; headers: IncomingMessage["headers"]; body: string }[],
   seq: 0, tokenCounter: 0, revokeRefresh: false,
+  // Fallos transitorios de Google: cuántas renovaciones de token o lecturas de un evento responden 503.
+  failRefresh: 0, failEventGet: 0,
 };
 function account(sub: string, email: string, calendars: FakeAccount["calendars"]) {
   const created: FakeAccount = { sub, email, calendars, events: new Map(calendars.map(c => [c.id, new Map()])) };
@@ -76,6 +78,7 @@ function handleFake(method: string, url: URL, headers: IncomingMessage["headers"
       if (!grant || grant.challenge !== challenge || grant.redirectUri !== form.get("redirect_uri")) return [400, { error: "invalid_grant", error_description: "Bad Request" }];
       return [200, issueTokens(grant.sub, true)];
     }
+    if (fake.failRefresh > 0) { fake.failRefresh -= 1; return [503, { error: "backend_error", error_description: "Backend Error" }]; }
     const sub = fake.refresh.get(form.get("refresh_token") ?? "");
     if (!sub || fake.revokeRefresh) return [400, { error: "invalid_grant", error_description: "Token has been expired or revoked." }];
     return [200, issueTokens(sub, false)];
@@ -111,6 +114,7 @@ function handleFake(method: string, url: URL, headers: IncomingMessage["headers"
   }
   const current = events.get(eventId);
   if (!current) return [404, { error: { message: "Not Found" } }];
+  if (method === "GET" && fake.failEventGet > 0) { fake.failEventGet -= 1; return [503, { error: { code: 503, message: "Backend Error" } }]; }
   if (method === "GET") return [200, publicEvent(current)];
   const ifMatch = headers["if-match"];
   if (ifMatch && ifMatch !== current.etag) return [412, { error: { code: 412, message: "Precondition Failed" } }];
@@ -665,10 +669,158 @@ test("13. panel dev: contadores de sincronización y registro reciente, sin secr
   assert.ok(overview.body.flags.some((f: any) => f.key === "google_watch_webhooks" && f.enabledGlobal === true));
 });
 
-test("14. desconectar: conservar los eventos como locales o borrarlos, y parar los canales de Google", async () => {
+test("14. una pestaña desfasada no pisa en silencio un cambio de Google ya recibido: 409 sync_stale", async () => {
+  const calendar = "ana@example.test";
+  putEvent(personal, calendar, "ev-obsoleto", allDay("Revisión", 20));
+  await syncNow(ana);
+  // Lo que tiene delante una pestaña abierta.
+  const seen = (await agenda(ana)).find(i => i.externalId === "ev-obsoleto")!;
+  const remote = () => personal.events.get(calendar)!.get("ev-obsoleto")!;
+  const patch = (body: unknown) => call(api.agendaUpdate, { cookie: ana.cookie, method: "PATCH", params: { id: seen.id }, body });
+  const moveTo = (offset: number) => ({ precision: "day", start: day(offset), timeZone: "Europe/Madrid", endExclusive: false });
+  // El evento se mueve en Google y el servidor lo recibe (webhook u otro dispositivo) sin que esa pestaña recargue.
+  putEvent(personal, calendar, "ev-obsoleto", { start: { date: day(22) }, end: { date: day(23) } });
+  await syncNow(ana);
+
+  let mark = fake.log.length;
+  const stale = await patch({ schedule: moveTo(21), baseEtag: seen.externalEtag });
+  assert.deepEqual([stale.status, stale.body.code], [409, "sync_stale"], JSON.stringify(stale.body));
+  // Devuelve la versión actual, sin marcarla en conflicto, para repintarla y repetir el cambio.
+  assert.deepEqual([stale.body.item.schedule.start, stale.body.item.externalEtag, stale.body.item.syncStatus], [day(22), remote().etag, "synced"]);
+  assert.equal(requestsSince(mark).length, 0, "nada salió hacia Google");
+  assert.deepEqual(remote().start, { date: day(22) });
+  assert.equal((await agenda(ana)).find(i => i.id === seen.id)!.schedule.start, day(22));
+  // Lo que no viaja a Google (el estado, la categoría) no depende de la versión.
+  assert.equal((await patch({ status: "done", baseEtag: seen.externalEtag })).status, 200);
+  assert.equal((await patch({ status: "open", baseEtag: seen.externalEtag })).status, 200);
+  assert.equal(requestsSince(mark).length, 0);
+  // Repetido sobre la versión actual, el cambio entra con If-Match.
+  mark = fake.log.length;
+  const retried = await patch({ schedule: moveTo(21), baseEtag: stale.body.item.externalEtag });
+  assert.equal(retried.status, 200, JSON.stringify(retried.body));
+  assert.equal(requestsSince(mark).find(r => r.method === "PATCH")!.headers["if-match"], stale.body.item.externalEtag);
+  assert.deepEqual([remote().start, retried.body.item.externalEtag], [{ date: day(21) }, remote().etag]);
+
+  // Borrar sobre una versión desfasada tampoco se lleva por delante el cambio remoto.
+  putEvent(personal, calendar, "ev-obsoleto", { summary: "Revisión ampliada" });
+  await syncNow(ana);
+  mark = fake.log.length;
+  const remove = (etag?: string) => call(api.agendaDelete, { cookie: ana.cookie, method: "DELETE", params: { id: seen.id },
+    path: "/api/agenda/x" + (etag ? "?baseEtag=" + encodeURIComponent(etag) : "") });
+  const staleDelete = await remove(retried.body.item.externalEtag);
+  assert.deepEqual([staleDelete.status, staleDelete.body.code, staleDelete.body.item.title], [409, "sync_stale", "Revisión ampliada"]);
+  assert.deepEqual([requestsSince(mark).length, remote().status], [0, "confirmed"]);
+  assert.deepEqual([(await remove(remote().etag)).status, remote().status], [200, "cancelled"]);
+});
+
+test("15. si falla la lectura del evento tras un 412, no se toma por borrado en Google", async () => {
+  const calendar = "ana@example.test";
+  putEvent(personal, calendar, "ev-lectura", allDay("Taller", 24));
+  await syncNow(ana);
+  const local = (await agenda(ana)).find(i => i.externalId === "ev-lectura")!;
+  const patch = () => call(api.agendaUpdate, { cookie: ana.cookie, method: "PATCH", params: { id: local.id }, body: { title: "Taller (aquí)" } });
+  putEvent(personal, calendar, "ev-lectura", { summary: "Taller (en Google)" });
+  fake.failEventGet = 1;
+  const failed = await patch();
+  assert.deepEqual([failed.status, failed.body.code], [500, "internal"]);
+  // El elemento no queda marcado como conflicto «eliminado en Google»: sigue como estaba.
+  const untouched = (await agenda(ana)).find(i => i.id === local.id)!;
+  assert.deepEqual([untouched.title, untouched.syncStatus, untouched.conflictRemote], ["Taller", "synced", null]);
+  // Al repetir, la lectura funciona y el conflicto trae la versión real de Google.
+  const clash = await patch();
+  assert.deepEqual([clash.status, clash.body.code, clash.body.remote.title], [409, "sync_conflict", "Taller (en Google)"]);
+  const resolved = await call(api.agendaResolveConflict, { cookie: ana.cookie, params: { id: local.id }, body: { resolution: "keep_remote" } });
+  assert.deepEqual([resolved.status, resolved.body.item.title], [200, "Taller (en Google)"]);
+  assert.equal([...personal.events.get(calendar)!.values()].filter(e => e.summary?.startsWith("Taller")).length, 1, "sin duplicados en Google");
+});
+
+test("16. un fallo transitorio al renovar el token no deja la conexión fuera de «Sincronizar ahora»", async () => {
+  const selected = (await connectors(ana)).sources.filter((s: any) => s.selected).length;
+  assert.ok(selected >= 1);
+  clock.offsetMs += 2 * 3_600_000;
+  fake.failRefresh = selected;
+  const failed = await syncNow(ana);
+  assert.deepEqual([failed.status, failed.body.synced, failed.body.errors.length], [200, 0, selected]);
+  assertNoSecrets(failed.body, "error transitorio");
+  assert.deepEqual((await connectors(ana)).connections.map((c: any) => c.status), ["error"]);
+  // El siguiente intento vuelve a probar la renovación y la conexión se recupera sola, sin pasar por Google otra vez.
+  const mark = fake.log.length;
+  const recovered = await syncNow(ana);
+  assert.deepEqual([recovered.status, recovered.body.synced, recovered.body.errors], [200, selected, []]);
+  assert.ok(requestsSince(mark).some(r => r.path === "/token"));
+  assert.deepEqual((await connectors(ana)).connections.map((c: any) => [c.status, c.lastError]), [["active", null]]);
+});
+
+test("17. «Sin definir» sobrevive al eco de su propio envío; un cambio real de Google sí se aplica", async () => {
+  const source = await sourceNamed(ana, "Personal");
+  const created = await call(api.agendaCreate, { cookie: ana.cookie, body: { title: "Quizá cine", kind: "event", status: "open", certainty: "unknown", sourceId: source.id,
+    schedule: { precision: "day", start: day(26), timeZone: "Europe/Madrid", endExclusive: false } } });
+  assert.equal(created.status, 201, JSON.stringify(created.body));
+  const item = created.body.item;
+  const calendar = "ana@example.test";
+  // Google no distingue «sin definir» de «confirmado».
+  assert.equal(personal.events.get(calendar)!.get(item.externalId)!.status, "confirmed");
+  const echo = await syncNow(ana);
+  assert.deepEqual(echo.body.logs.filter((l: any) => l.sourceName === "Personal").map((l: any) => [l.itemsCreated, l.itemsUpdated]), [[0, 0]]);
+  assert.equal((await agenda(ana)).find(i => i.id === item.id)!.certainty, "unknown");
+  // Marcarlo como provisional en Google sí cambia la certeza aquí.
+  putEvent(personal, calendar, item.externalId, { status: "tentative" });
+  await syncNow(ana);
+  const tentative = (await agenda(ana)).find(i => i.id === item.id)!;
+  assert.equal(tentative.certainty, "forecast");
+  assert.equal((await call(api.agendaDelete, { cookie: ana.cookie, method: "DELETE", params: { id: item.id }, path: "/api/agenda/x?baseEtag=" + encodeURIComponent(tentative.externalEtag) })).status, 200);
+});
+
+test("18. webhook: un calendario desactivado no importa nada y una sincronización en curso pide reintento", async () => {
+  const calendar = "ana@example.test";
+  const source = await sourceNamed(ana, "Personal");
+  const channel = async () => (await ctx.db.query<{ watch_channel_id: string | null }>(`SELECT watch_channel_id FROM calendar_sources WHERE id = $1`, [source.id]))[0].watch_channel_id;
+  const channelId = (await channel())!;
+  const token = fake.watches.get(channelId)!.token;
+  const hook = () => call(api.googleWebhook, { method: "POST", external: true, headers: { "x-goog-channel-id": channelId, "x-goog-channel-token": token, "x-goog-resource-state": "exists" } });
+
+  // Con otra sincronización del mismo calendario en curso, el aviso no se da por entregado: 503 y Google reintenta.
+  const lockKey = "timetuck:sync:lock:" + source.id;
+  const lock = (await ctx.cache.acquireLock(lockKey, 60))!;
+  putEvent(personal, calendar, "ev-reintento", allDay("Llega al reintentar", 27));
+  const busy = await hook();
+  assert.deepEqual([busy.status, busy.body.code], [503, "sync_in_progress"]);
+  assert.ok(!(await agenda(ana)).some(i => i.title === "Llega al reintentar"));
+  await ctx.cache.releaseLock(lockKey, lock);
+  assert.deepEqual([(await hook()).body, (await agenda(ana)).some(i => i.title === "Llega al reintentar")], [{ ok: true, synced: true }, true]);
+
+  // Un canal que sigue armado sobre un calendario ya desactivado no importa nada.
+  await ctx.db.query(`UPDATE calendar_sources SET selected = FALSE WHERE id = $1`, [source.id]);
+  putEvent(personal, calendar, "ev-apagado", allDay("No debe entrar", 28));
+  let mark = fake.log.length;
+  assert.deepEqual((await hook()).body, { ok: true, ignored: true });
+  assert.equal(requestsSince(mark).length, 0);
+  await ctx.db.query(`UPDATE calendar_sources SET selected = TRUE WHERE id = $1`, [source.id]);
+
+  // Desactivar olvida el canal aunque no se pueda avisar a Google (token caducado y renovación caída).
+  clock.offsetMs += 2 * 3_600_000;
+  fake.failRefresh = 1;
+  mark = fake.log.length;
+  const off = await call(api.sourceUpdate, { cookie: ana.cookie, method: "PATCH", params: { id: source.id }, body: { selected: false } });
+  assert.deepEqual([off.status, off.body.source.selected], [200, false]);
+  assert.ok(!requestsSince(mark).some(r => r.path === "/calendar/v3/channels/stop"), "Google no llegó a recibir el aviso de parada");
+  assert.equal(await channel(), null);
+  assert.deepEqual((await hook()).body, { ok: true, ignored: true });
+  assert.ok(!(await agenda(ana)).some(i => i.title === "No debe entrar"));
+  // Al reactivarlo se importa lo pendiente y se arma un canal nuevo.
+  const on = await call(api.sourceUpdate, { cookie: ana.cookie, method: "PATCH", params: { id: source.id }, body: { selected: true } });
+  assert.deepEqual([on.status, on.body.source.selected], [200, true]);
+  assert.ok((await agenda(ana)).some(i => i.title === "No debe entrar"));
+  assert.notEqual(await channel(), channelId);
+  assert.ok(await channel());
+});
+
+test("19. desconectar: conservar los eventos como locales o borrarlos, y parar los canales de Google", async () => {
   const anaState = await connectors(ana);
   const imported = (await agenda(ana)).filter(i => i.sourceProvider === "google").length;
-  const anaChannels = [...fake.watches.entries()].filter(([, w]) => w.calendar !== "bea@example.test").map(([id]) => id);
+  // Los canales que siguen armados en este momento: todos deben pararse en Google al desconectar.
+  const anaChannels = (await ctx.db.query<{ watch_channel_id: string }>(`SELECT watch_channel_id FROM calendar_sources WHERE user_id = $1 AND watch_channel_id IS NOT NULL`, [ana.id])).map(r => r.watch_channel_id);
+  assert.ok(anaChannels.length >= 1);
   const kept = await call(api.connectorDelete, { cookie: ana.cookie, method: "DELETE", params: { id: anaState.connections[0].id }, path: "/api/connectors/x" });
   assert.deepEqual([kept.status, kept.body], [200, { ok: true }]);
   assert.deepEqual(anaChannels.filter(id => !fake.stopped.includes(id)), []);
@@ -691,4 +843,56 @@ test("14. desconectar: conservar los eventos como locales o borrarlos, y parar l
   // En Google no se borra nada al desconectar.
   assert.equal(work.events.get("bea@example.test")!.get("ev-bea")!.status, "confirmed");
   assert.equal((await call(api.connectorDelete, { cookie: bea.cookie, method: "DELETE", params: { id: beaState.connections[0].id }, path: "/api/connectors/x" })).status, 404);
+});
+
+test("20. reconectar tras conservar: las copias se reenlazan sin duplicarse y no consumen el tope", async () => {
+  const calendar = "ana@example.test";
+  const kept = await agenda(ana);
+  assert.ok(kept.length >= 3 && kept.every(i => i.sourceProvider === "local"));
+  const alive = new Set([...personal.events.get(calendar)!.values()].filter(e => e.status !== "cancelled").map(e => e.id));
+  const linkable = (await ctx.db.query<{ id: string; external_id: string }>(
+    `SELECT id, external_id FROM agenda_items WHERE user_id = $1 AND source_id IS NULL AND external_id IS NOT NULL`, [ana.id])).filter(r => alive.has(r.external_id));
+  assert.ok(linkable.length >= 2, "hay copias conservadas de eventos que siguen en Google");
+  // Una de ellas recibe una categoría a mano mientras es local: debe sobrevivir al reenlace.
+  const categories = (await call(api.categoryList, { cookie: ana.cookie })).body.categories as { id: string }[];
+  const pinned = linkable[0];
+  assert.equal((await call(api.agendaUpdate, { cookie: ana.cookie, method: "PATCH", params: { id: pinned.id }, body: { categoryId: categories[1].id } })).status, 200);
+  // Otra se edita de verdad (el título) mientras es local: al reenlazar no se pisa, queda en conflicto.
+  const edited = linkable[1];
+  const googleTitle = personal.events.get(calendar)!.get(edited.external_id)!.summary;
+  assert.equal((await call(api.agendaUpdate, { cookie: ana.cookie, method: "PATCH", params: { id: edited.id }, body: { title: "Editado sin conexión" } })).status, 200);
+
+  // Las copias conservadas no cuentan para el tope de 500 elementos propios.
+  await ctx.db.query(
+    `INSERT INTO agenda_items (id, user_id, title, kind, status, certainty, source_provider, external_id, created_at, updated_at)
+     SELECT 'relleno-' || n, $1, 'Conservado ' || n, 'event', 'open', 'confirmed', 'local', 'relleno-ext-' || n, now(), now() FROM generate_series(1, 500) AS n`, [ana.id]);
+  const own = await call(api.agendaCreate, { cookie: ana.cookie, body: { title: "Tarea propia", kind: "task", status: "open", certainty: "confirmed" } });
+  assert.equal(own.status, 201, JSON.stringify(own.body));
+  await ctx.db.query(`DELETE FROM agenda_items WHERE user_id = $1 AND id LIKE 'relleno-%'`, [ana.id]);
+  assert.equal((await call(api.agendaDelete, { cookie: ana.cookie, method: "DELETE", params: { id: own.body.item.id } })).status, 200);
+
+  const total = (await agenda(ana)).length;
+  assert.equal(new URL((await connect(ana, "sub-ana")).response.headers.get("location")!).searchParams.get("status"), "connected");
+  const after = await agenda(ana);
+  const duplicated = await ctx.db.query(`SELECT external_id FROM agenda_items WHERE user_id = $1 AND external_id IS NOT NULL GROUP BY external_id HAVING COUNT(*) > 1`, [ana.id]);
+  assert.deepEqual(duplicated, [], "ningún evento de Google aparece dos veces");
+  const source = await sourceNamed(ana, "Personal");
+  for (const row of linkable) {
+    const item = after.find(i => i.id === row.id)!;
+    assert.deepEqual([item.sourceProvider, item.sourceId, item.externalId, item.syncStatus], ["google", source.id, row.external_id, row === edited ? "conflict" : "synced"], row.external_id);
+  }
+  const clash = after.find(i => i.id === edited.id)!;
+  assert.deepEqual([clash.title, clash.conflictRemote.title, personal.events.get(calendar)!.get(edited.external_id)!.summary], ["Editado sin conexión", googleTitle, googleTitle]);
+  assert.deepEqual((await connectors(ana)).recentLogs[0].conflicts, 1);
+  const mine = await call(api.agendaResolveConflict, { cookie: ana.cookie, params: { id: edited.id }, body: { resolution: "keep_local" } });
+  assert.deepEqual([mine.status, mine.body.item.syncStatus, personal.events.get(calendar)!.get(edited.external_id)!.summary], [200, "synced", "Editado sin conexión"]);
+  // Solo se añade lo que de verdad es nuevo en Google; nada de lo conservado se repite.
+  const fresh = [...alive].filter(id => !linkable.some(r => r.external_id === id)).length;
+  assert.equal(after.length, total + fresh);
+  const relinked = after.find(i => i.id === pinned.id)!;
+  assert.deepEqual([relinked.categoryId, relinked.categoryLocked], [categories[1].id, true]);
+  // De nuevo enlazado, editarlo vuelve a escribir en Google.
+  const pushed = await call(api.agendaUpdate, { cookie: ana.cookie, method: "PATCH", params: { id: pinned.id }, body: { title: "Reenlazado y editado", baseEtag: relinked.externalEtag } });
+  assert.equal(pushed.status, 200, JSON.stringify(pushed.body));
+  assert.equal(personal.events.get(calendar)!.get(pinned.external_id)!.summary, "Reenlazado y editado");
 });

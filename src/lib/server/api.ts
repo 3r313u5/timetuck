@@ -83,7 +83,7 @@ export const agendaUpdate: Handler = async (ctx, request, params) => {
 };
 export const agendaDelete: Handler = async (ctx, request, params) => {
   const user = await requireUser(ctx, request);
-  await repo.deleteItem(ctx, user.id, param(params, "id"), request);
+  await repo.deleteItem(ctx, user.id, param(params, "id"), request, new URL(request.url).searchParams.get("baseEtag"));
   return json({ ok: true });
 };
 export const agendaReplace: Handler = async (ctx, request) => {

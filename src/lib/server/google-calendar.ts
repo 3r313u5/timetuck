@@ -352,7 +352,8 @@ export class GoogleCalendarConnector implements CalendarConnector {
     const path = `/calendars/${encodeURIComponent(sourceExternalId)}/events/${encodeURIComponent(externalId)}`;
     const { status, data } = await this.request<GoogleCalendarEventPayload>(tokens, path);
     if (status === 404 || status === 410 || data?.status === "cancelled") return null;
-    if (status < 200 || status >= 300) return null;
+    // null significa «borrado en Google». Un fallo de lectura (cuota, 5xx) no puede confundirse con eso.
+    if (status < 200 || status >= 300) throw googleErrorFromPayload(status, data, "No se pudo leer el evento en Google Calendar.");
     const parsed = googleEventToRemoteChange(data, defaultZone);
     return parsed ? remoteChangeToSnapshot(parsed) : null;
   }

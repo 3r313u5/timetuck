@@ -140,9 +140,11 @@ export async function listItems(ctx: AppContext, userId: string): Promise<Calend
   return items;
 }
 
-// El tope de la agenda cuenta solo lo creado en TimeTuck: lo que llega de un calendario conectado no lo consume.
+// El tope de la agenda cuenta solo lo creado en TimeTuck: lo que llega de un calendario conectado no lo consume,
+// tampoco las copias que se conservan al desconectarlo (sin origen, pero con su id externo).
 async function assertItemRoom(db: SqlExecutor, userId: string) {
-  const count = await db.query<{ total: number }>(`SELECT COUNT(*)::int AS total FROM agenda_items WHERE user_id = $1 AND source_id IS NULL`, [userId]);
+  const count = await db.query<{ total: number }>(
+    `SELECT COUNT(*)::int AS total FROM agenda_items WHERE user_id = $1 AND source_id IS NULL AND external_id IS NULL`, [userId]);
   if (count[0].total >= MAX_ITEMS) throw new HttpError(409, "Has alcanzado el máximo de elementos de la agenda.", "limit");
 }
 const needsRequest = () => new HttpError(500, "Falta el contexto de la petición para sincronizar.", "internal");
@@ -203,7 +205,8 @@ export async function updateItem(ctx: AppContext, userId: string, id: string, in
   let pushed: Awaited<ReturnType<typeof pushExternalUpdate>> = null;
   if (isSynced(before)) {
     if (!request) throw needsRequest();
-    pushed = await pushExternalUpdate(ctx, userId, before, await nextItem(ctx.db, userId, before, input), request);
+    pushed = await pushExternalUpdate(ctx, userId, before, await nextItem(ctx.db, userId, before, input), request,
+      typeof input.baseEtag === "string" ? input.baseEtag : null);
   }
   const item = await ctx.db.transaction(async tx => {
     const current = await tx.query<Row>(`SELECT ${ITEM_COLUMNS} FROM agenda_items WHERE id = $1 AND user_id = $2 FOR UPDATE`, [id, userId]);
@@ -230,14 +233,15 @@ export async function updateItem(ctx: AppContext, userId: string, id: string, in
   return item;
 }
 
-export async function deleteItem(ctx: AppContext, userId: string, id: string, request?: Request): Promise<void> {
+export async function deleteItem(ctx: AppContext, userId: string, id: string, request?: Request, baseEtag?: string | null): Promise<void> {
   const current = await ctx.db.query<Row>(`SELECT ${ITEM_COLUMNS} FROM agenda_items WHERE id = $1 AND user_id = $2`, [id, userId]);
   if (!current[0]) throw notFound("El elemento");
   const base = mapItem(current[0]);
   if (isSynced(base)) {
     if (!request) throw needsRequest();
     // Solo lectura responde 409 source_readonly; un cambio concurrente en Google, 409 sync_conflict.
-    await pushExternalDelete(ctx, userId, base, request);
+    // Y si el cliente borra sobre una versión que ya no es la última recibida de Google, 409 sync_stale.
+    await pushExternalDelete(ctx, userId, base, request, baseEtag);
   }
   const rows = await ctx.db.query(`DELETE FROM agenda_items WHERE id = $1 AND user_id = $2 RETURNING id`, [id, userId]);
   if (!rows.length) throw notFound("El elemento");
@@ -441,7 +445,7 @@ export async function deleteRule(ctx: AppContext, userId: string, id: string): P
 export async function applyRulesToItems(ctx: AppContext, userId: string): Promise<{ examined: number; updated: number }> {
   const result = await ctx.db.transaction(async tx => {
     const rules = await rulesOf(tx, userId);
-    const rows = await tx.query<Row>(`SELECT ${ITEM_COLUMNS} FROM agenda_items WHERE user_id = $1 AND category_locked = FALSE FOR UPDATE`, [userId]);
+    const rows = await tx.query<Row>(`SELECT ${ITEM_COLUMNS} FROM agenda_items WHERE user_id = $1 AND category_locked = FALSE ORDER BY created_at, id FOR UPDATE`, [userId]);
     let updated = 0;
     for (const item of rows.map(mapItem)) {
       const categoryId = classify(item, rules);
