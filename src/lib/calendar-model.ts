@@ -3,12 +3,22 @@ export type Certainty = "confirmed" | "forecast" | "unknown";
 export type Status = "open" | "done";
 export type SourceProvider = "local" | "google" | "notion";
 export const SOURCE_PROVIDERS: readonly SourceProvider[] = ["local", "google", "notion"];
+export type SyncStatus = "synced" | "pending" | "conflict" | "error";
+export const SYNC_STATUSES: readonly SyncStatus[] = ["synced", "pending", "conflict", "error"];
 export interface Schedule {
   precision: "day" | "instant" | "range";
   start: string;
   end?: string | null;
   timeZone: string;
   endExclusive: boolean;
+}
+export interface RemoteConflictSnapshot {
+  title: string;
+  kind: Kind;
+  certainty: Certainty;
+  schedule: Schedule | null;
+  externalEtag: string | null;
+  externalUpdatedAt: string | null;
 }
 export interface CalendarItem {
   id: string;
@@ -22,6 +32,13 @@ export interface CalendarItem {
   categoryLocked?: boolean;
   sourceProvider?: SourceProvider;
   sourceName?: string | null;
+  sourceId?: string | null;
+  externalId?: string | null;
+  externalEtag?: string | null;
+  externalUpdatedAt?: string | null;
+  syncStatus?: SyncStatus;
+  syncError?: string | null;
+  conflictRemote?: RemoteConflictSnapshot | null;
 }
 
 export const DEFAULT_ZONE = "Europe/Madrid";
@@ -155,11 +172,18 @@ export function isCalendarItem(raw: unknown): raw is CalendarItem {
   if (typeof i.id !== "string" || !i.id.trim() || typeof i.title !== "string" || !i.title.trim()
     || !["event", "task"].includes(i.kind ?? "") || !["open", "done"].includes(i.status ?? "")
     || !Object.hasOwn(certaintyLabels, i.certainty ?? "") || (i.deadline != null && !validDate(i.deadline))) return false;
-  // Campos opcionales de categoría y origen: ausentes o null son válidos.
+  // Campos opcionales de categoría, origen y sincronización externa: ausentes o null son válidos.
   if ((i.categoryId != null && (typeof i.categoryId !== "string" || !i.categoryId.trim()))
     || (i.categoryLocked != null && typeof i.categoryLocked !== "boolean")
     || (i.sourceProvider != null && !SOURCE_PROVIDERS.includes(i.sourceProvider))
-    || (i.sourceName != null && typeof i.sourceName !== "string")) return false;
+    || (i.sourceName != null && typeof i.sourceName !== "string")
+    || (i.sourceId != null && typeof i.sourceId !== "string")
+    || (i.externalId != null && typeof i.externalId !== "string")
+    || (i.externalEtag != null && typeof i.externalEtag !== "string")
+    || (i.externalUpdatedAt != null && typeof i.externalUpdatedAt !== "string")
+    || (i.syncStatus != null && !SYNC_STATUSES.includes(i.syncStatus))
+    || (i.syncError != null && typeof i.syncError !== "string")
+    || (i.conflictRemote != null && typeof i.conflictRemote !== "object")) return false;
   const s = i.schedule;
   if (s == null) return true;
   if (!validZone(s.timeZone) || !validDate(s.start) || typeof s.endExclusive !== "boolean"

@@ -1,7 +1,7 @@
 // Repositorios SQL. Toda función recibe el userId autenticado y toda consulta filtra por user_id.
 import { randomUUID } from "node:crypto";
 import { addDays, isCalendarItem } from "../calendar-model.ts";
-import type { CalendarItem, Schedule } from "../calendar-model.ts";
+import type { CalendarItem, RemoteConflictSnapshot, Schedule, SyncStatus } from "../calendar-model.ts";
 import { CATEGORY_ICONS, DEFAULT_RULE_PRIORITY, MATCH_FIELDS, MATCH_TYPES, evaluateCategoryRules, isColorToken, slugify } from "../categories.ts";
 import type { CategoryRule, ColorToken, LifeCategory, MatchField, MatchType, RuleSubject } from "../categories.ts";
 import { defaultLimitsForTier, evaluateQuota, isQuotaTier, isRole, isVoiceProvider, limitFor, validDailyLimit } from "../quotas.ts";
@@ -11,6 +11,8 @@ import type { AppUser } from "./auth.ts";
 import type { AppContext } from "./context.ts";
 import type { SqlExecutor } from "./db.ts";
 import { HttpError } from "./http.ts";
+import type { SyncLogView } from "../connectors.ts";
+import { mapSyncLog, prepareExternalCreate, pushExternalDelete, pushExternalUpdate } from "./sync-service.ts";
 
 type Row = Record<string, unknown>;
 type Input = Record<string, unknown>;
@@ -22,14 +24,34 @@ const has = (input: Input, key: string) => Object.hasOwn(input, key);
 
 // ---------- Agenda ----------
 const ITEM_COLUMNS = `id, title, kind, status, certainty, category_id, category_locked, source_provider, source_name,
+  source_id, external_id, external_etag, external_updated_at, sync_status, sync_error, conflict_remote_json,
   schedule_precision, schedule_start, schedule_end, schedule_zone, schedule_end_exclusive, deadline`;
-function mapItem(row: Row): CalendarItem {
+export type AgendaRow = Record<string, unknown>;
+function parseConflict(raw: unknown): RemoteConflictSnapshot | null {
+  if (typeof raw !== "string" || !raw) return null;
+  try {
+    const parsed = JSON.parse(raw) as RemoteConflictSnapshot | null;
+    return parsed && typeof parsed === "object" && typeof parsed.title === "string" ? parsed : null;
+  } catch { return null; }
+}
+// Los campos de sincronización solo viajan en los elementos enlazados a un calendario conectado:
+// un elemento local conserva exactamente la forma de la Fase 1.
+export function mapAgendaItemRow(row: AgendaRow): CalendarItem {
   const item: CalendarItem = {
     id: String(row.id), title: String(row.title), kind: row.kind as CalendarItem["kind"], status: row.status as CalendarItem["status"],
     certainty: row.certainty as CalendarItem["certainty"], categoryId: (row.category_id as string | null) ?? null,
     categoryLocked: row.category_locked === true, sourceProvider: row.source_provider as CalendarItem["sourceProvider"],
     sourceName: (row.source_name as string | null) ?? null,
   };
+  if (row.source_id) {
+    item.sourceId = String(row.source_id);
+    item.externalId = (row.external_id as string | null) ?? null;
+    item.externalEtag = (row.external_etag as string | null) ?? null;
+    item.externalUpdatedAt = row.external_updated_at ? isoTime(row.external_updated_at) : null;
+    item.syncStatus = ((row.sync_status as SyncStatus | null) ?? "synced");
+    item.syncError = (row.sync_error as string | null) ?? null;
+    item.conflictRemote = parseConflict(row.conflict_remote_json);
+  }
   if (row.schedule_precision) {
     item.schedule = {
       precision: row.schedule_precision as Schedule["precision"], start: String(row.schedule_start),
@@ -39,6 +61,8 @@ function mapItem(row: Row): CalendarItem {
   if (row.deadline) item.deadline = String(row.deadline);
   return item;
 }
+const mapItem = mapAgendaItemRow;
+const isSynced = (item: CalendarItem) => !!item.sourceId && !!item.externalId && item.sourceProvider !== "local";
 
 // Construye un elemento válido a partir de la entrada del cliente y, al editar, del elemento actual.
 // El id y el origen los decide siempre el servidor.
@@ -64,6 +88,12 @@ function categoryInput(input: Input): string | null | undefined {
   return value;
 }
 
+function sourceInput(input: Input): string | null {
+  if (!has(input, "sourceId") || input.sourceId === null || input.sourceId === "") return null;
+  if (typeof input.sourceId !== "string" || input.sourceId.length > 80) throw invalid("Calendario de destino no válido.");
+  return input.sourceId;
+}
+
 async function ownedCategoryIds(db: SqlExecutor, userId: string) {
   return new Set((await db.query<{ id: string }>(`SELECT id FROM life_categories WHERE user_id = $1`, [userId])).map(row => row.id));
 }
@@ -74,11 +104,13 @@ async function insertItem(db: SqlExecutor, userId: string, item: CalendarItem, n
   const s = item.schedule;
   const rows = await db.query<Row>(
     `INSERT INTO agenda_items (id, user_id, title, kind, status, certainty, category_id, category_locked, source_provider, source_name,
-       schedule_precision, schedule_start, schedule_end, schedule_zone, schedule_end_exclusive, deadline, created_at, updated_at)
-     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $17) RETURNING ${ITEM_COLUMNS}`,
+       schedule_precision, schedule_start, schedule_end, schedule_zone, schedule_end_exclusive, deadline, created_at, updated_at,
+       source_id, external_id, external_etag, external_updated_at)
+     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $17, $18, $19, $20, $21) RETURNING ${ITEM_COLUMNS}`,
     [item.id, userId, item.title, item.kind, item.status, item.certainty, item.categoryId ?? null, item.categoryLocked === true,
       item.sourceProvider ?? "local", item.sourceName ?? null, s?.precision ?? null, s?.start ?? null, s?.end ?? null,
-      s?.timeZone ?? null, s ? s.endExclusive : null, item.deadline ?? null, now.toISOString()]);
+      s?.timeZone ?? null, s ? s.endExclusive : null, item.deadline ?? null, now.toISOString(),
+      item.sourceId ?? null, item.externalId ?? null, item.externalEtag ?? null, item.externalUpdatedAt ?? null]);
   return mapItem(rows[0]);
 }
 const invalidateAgenda = (ctx: AppContext, userId: string) => ctx.cache.del(agendaCacheKey(userId));
@@ -108,19 +140,42 @@ export async function listItems(ctx: AppContext, userId: string): Promise<Calend
   return items;
 }
 
-export async function createItem(ctx: AppContext, userId: string, input: Input): Promise<CalendarItem> {
+// El tope de la agenda cuenta solo lo creado en TimeTuck: lo que llega de un calendario conectado no lo consume,
+// tampoco las copias que se conservan al desconectarlo (sin origen, pero con su id externo).
+async function assertItemRoom(db: SqlExecutor, userId: string) {
+  const count = await db.query<{ total: number }>(
+    `SELECT COUNT(*)::int AS total FROM agenda_items WHERE user_id = $1 AND source_id IS NULL AND external_id IS NULL`, [userId]);
+  if (count[0].total >= MAX_ITEMS) throw new HttpError(409, "Has alcanzado el máximo de elementos de la agenda.", "limit");
+}
+const needsRequest = () => new HttpError(500, "Falta el contexto de la petición para sincronizar.", "internal");
+
+// Con sourceId el evento se crea primero en el calendario externo y después se guarda enlazado a él.
+export async function createItem(ctx: AppContext, userId: string, input: Input, request?: Request): Promise<CalendarItem> {
   const draft = { ...draftItem(input), id: randomUUID() };
   const chosen = categoryInput(input) ?? null;
+  const sourceId = sourceInput(input);
+  let sourceDefaultCategory: string | null = null;
+  if (sourceId) {
+    if (!request) throw needsRequest();
+    if (draft.kind !== "event" || !draft.schedule) throw invalid("Solo los eventos con fecha se pueden crear en un calendario conectado.");
+    // Todo lo que puede fallar en local se comprueba antes de escribir fuera.
+    await assertItemRoom(ctx.db, userId);
+    if (chosen) await assertOwnCategory(ctx.db, userId, chosen);
+    const external = await prepareExternalCreate(ctx, userId, sourceId, draft, request);
+    draft.sourceProvider = external.sourceProvider; draft.sourceName = external.sourceName; draft.sourceId = external.sourceId;
+    draft.externalId = external.externalId; draft.externalEtag = external.externalEtag; draft.externalUpdatedAt = external.externalUpdatedAt;
+    const source = await ctx.db.query<Row>(`SELECT default_category_id FROM calendar_sources WHERE id = $1 AND user_id = $2`, [sourceId, userId]);
+    sourceDefaultCategory = (source[0]?.default_category_id as string | null) ?? null;
+  }
   const item = await ctx.db.transaction(async tx => {
-    const count = await tx.query<{ total: number }>(`SELECT COUNT(*)::int AS total FROM agenda_items WHERE user_id = $1`, [userId]);
-    if (count[0].total >= MAX_ITEMS) throw new HttpError(409, "Has alcanzado el máximo de elementos de la agenda.", "limit");
+    if (!sourceId) await assertItemRoom(tx, userId);
     if (chosen) {
       // Elegida a mano: queda bloqueada frente a las reglas.
       await assertOwnCategory(tx, userId, chosen);
       draft.categoryId = chosen; draft.categoryLocked = true;
     } else {
       draft.categoryLocked = false;
-      draft.categoryId = classify(draft, await rulesOf(tx, userId));
+      draft.categoryId = classify(draft, await rulesOf(tx, userId)) ?? sourceDefaultCategory;
     }
     return insertItem(tx, userId, draft, ctx.now());
   });
@@ -128,40 +183,74 @@ export async function createItem(ctx: AppContext, userId: string, input: Input):
   return item;
 }
 
-export async function updateItem(ctx: AppContext, userId: string, id: string, input: Input): Promise<CalendarItem> {
+// Aplica la entrada del cliente sobre el elemento actual, con la misma política de categorías que al crear.
+async function nextItem(db: SqlExecutor, userId: string, base: CalendarItem, input: Input): Promise<CalendarItem> {
+  const next = draftItem(input, base);
+  const chosen = categoryInput(input);
+  next.categoryId = base.categoryId ?? null; next.categoryLocked = base.categoryLocked === true;
+  if (chosen !== undefined) {
+    if (chosen) await assertOwnCategory(db, userId, chosen);
+    // Asignar a mano bloquea. Volver a "automática" libera el elemento para las reglas.
+    next.categoryId = chosen; next.categoryLocked = chosen !== null;
+  }
+  return next;
+}
+
+export async function updateItem(ctx: AppContext, userId: string, id: string, input: Input, request?: Request): Promise<CalendarItem> {
+  // Un elemento enlazado se escribe antes en el calendario externo, fuera de la transacción: la llamada de red
+  // no retiene bloqueos y un conflicto (412) deja el elemento marcado y corta aquí con 409.
+  const peek = await ctx.db.query<Row>(`SELECT ${ITEM_COLUMNS} FROM agenda_items WHERE id = $1 AND user_id = $2`, [id, userId]);
+  if (!peek[0]) throw notFound("El elemento");
+  const before = mapItem(peek[0]);
+  let pushed: Awaited<ReturnType<typeof pushExternalUpdate>> = null;
+  if (isSynced(before)) {
+    if (!request) throw needsRequest();
+    pushed = await pushExternalUpdate(ctx, userId, before, await nextItem(ctx.db, userId, before, input), request,
+      typeof input.baseEtag === "string" ? input.baseEtag : null);
+  }
   const item = await ctx.db.transaction(async tx => {
     const current = await tx.query<Row>(`SELECT ${ITEM_COLUMNS} FROM agenda_items WHERE id = $1 AND user_id = $2 FOR UPDATE`, [id, userId]);
     if (!current[0]) throw notFound("El elemento");
     const base = mapItem(current[0]);
-    const next = draftItem(input, base);
-    const chosen = categoryInput(input);
-    next.categoryId = base.categoryId ?? null; next.categoryLocked = base.categoryLocked === true;
-    if (chosen !== undefined) {
-      if (chosen) await assertOwnCategory(tx, userId, chosen);
-      // Asignar a mano bloquea. Volver a "automática" libera el elemento para las reglas.
-      next.categoryId = chosen; next.categoryLocked = chosen !== null;
-    }
+    const next = await nextItem(tx, userId, base, input);
     const s = next.schedule;
     const rows = await tx.query<Row>(
       `UPDATE agenda_items SET title = $3, kind = $4, status = $5, certainty = $6, category_id = $7, category_locked = $8,
          schedule_precision = $9, schedule_start = $10, schedule_end = $11, schedule_zone = $12, schedule_end_exclusive = $13,
-         deadline = $14, updated_at = $15
+         deadline = $14, updated_at = $15,
+         external_etag = CASE WHEN $16 THEN $17 ELSE external_etag END,
+         external_updated_at = CASE WHEN $16 THEN $18::timestamptz ELSE external_updated_at END,
+         sync_status = CASE WHEN $16 THEN 'synced' ELSE sync_status END,
+         sync_error = CASE WHEN $16 THEN NULL ELSE sync_error END,
+         conflict_remote_json = CASE WHEN $16 THEN NULL ELSE conflict_remote_json END
        WHERE id = $1 AND user_id = $2 RETURNING ${ITEM_COLUMNS}`,
       [id, userId, next.title, next.kind, next.status, next.certainty, next.categoryId, next.categoryLocked, s?.precision ?? null,
-        s?.start ?? null, s?.end ?? null, s?.timeZone ?? null, s ? s.endExclusive : null, next.deadline ?? null, ctx.now().toISOString()]);
+        s?.start ?? null, s?.end ?? null, s?.timeZone ?? null, s ? s.endExclusive : null, next.deadline ?? null, ctx.now().toISOString(),
+        pushed !== null, pushed?.externalEtag ?? null, pushed?.externalUpdatedAt ?? null]);
     return mapItem(rows[0]);
   });
   await invalidateAgenda(ctx, userId);
   return item;
 }
 
-export async function deleteItem(ctx: AppContext, userId: string, id: string): Promise<void> {
+export async function deleteItem(ctx: AppContext, userId: string, id: string, request?: Request, baseEtag?: string | null): Promise<void> {
+  const current = await ctx.db.query<Row>(`SELECT ${ITEM_COLUMNS} FROM agenda_items WHERE id = $1 AND user_id = $2`, [id, userId]);
+  if (!current[0]) throw notFound("El elemento");
+  const base = mapItem(current[0]);
+  if (isSynced(base)) {
+    if (!request) throw needsRequest();
+    // Solo lectura responde 409 source_readonly; un cambio concurrente en Google, 409 sync_conflict.
+    // Y si el cliente borra sobre una versión que ya no es la última recibida de Google, 409 sync_stale.
+    await pushExternalDelete(ctx, userId, base, request, baseEtag);
+  }
   const rows = await ctx.db.query(`DELETE FROM agenda_items WHERE id = $1 AND user_id = $2 RETURNING id`, [id, userId]);
   if (!rows.length) throw notFound("El elemento");
   await invalidateAgenda(ctx, userId);
 }
 
-// Sustituye toda la agenda del usuario. Los ids recibidos se descartan y se generan nuevos.
+// Sustituye la agenda local del usuario. Los ids recibidos se descartan y se generan nuevos.
+// Los elementos sincronizados desde un calendario externo no se tocan: «Cargar demo» y «Vaciar agenda»
+// nunca borran eventos de Google. Devuelve la agenda completa resultante.
 export async function replaceItems(ctx: AppContext, userId: string, rawItems: unknown): Promise<CalendarItem[]> {
   if (!Array.isArray(rawItems) || rawItems.length > MAX_ITEMS) throw invalid("La agenda enviada no es válida.");
   const drafts = rawItems.map(raw => {
@@ -169,20 +258,18 @@ export async function replaceItems(ctx: AppContext, userId: string, rawItems: un
     const input = raw as Input;
     return { draft: draftItem(input), category: categoryInput(input) ?? null, locked: input.categoryLocked === true };
   });
-  const items = await ctx.db.transaction(async tx => {
+  await ctx.db.transaction(async tx => {
     const owned = await ownedCategoryIds(tx, userId);
     const rules = await rulesOf(tx, userId);
-    await tx.query(`DELETE FROM agenda_items WHERE user_id = $1`, [userId]);
-    const created: CalendarItem[] = [];
+    await tx.query(`DELETE FROM agenda_items WHERE user_id = $1 AND source_provider = 'local'`, [userId]);
     for (const { draft, category, locked } of drafts) {
       const known = category && owned.has(category) ? category : null;
       const item = { ...draft, id: randomUUID(), categoryId: known ?? classify(draft, rules), categoryLocked: known !== null && locked };
-      created.push(await insertItem(tx, userId, item, ctx.now()));
+      await insertItem(tx, userId, item, ctx.now());
     }
-    return created;
   });
   await invalidateAgenda(ctx, userId);
-  return items;
+  return listItems(ctx, userId);
 }
 
 // ---------- Categorías ----------
@@ -278,6 +365,8 @@ async function rulesOf(db: SqlExecutor, userId: string): Promise<CategoryRule[]>
   const rows = await db.query<Row>(`SELECT ${RULE_COLUMNS} FROM category_rules WHERE user_id = $1 ORDER BY priority DESC, created_at, id`, [userId]);
   return rows.map(mapRule);
 }
+// Reglas del usuario para clasificar lo que entra por sincronización, dentro de la transacción de quien llama.
+export function listRulesForSync(db: SqlExecutor, userId: string): Promise<CategoryRule[]> { return rulesOf(db, userId); }
 function ruleFields(input: Input, partial: boolean) {
   const fields: Partial<Omit<CategoryRule, "id" | "createdAt">> = {};
   if (!partial || has(input, "categoryId")) {
@@ -356,7 +445,7 @@ export async function deleteRule(ctx: AppContext, userId: string, id: string): P
 export async function applyRulesToItems(ctx: AppContext, userId: string): Promise<{ examined: number; updated: number }> {
   const result = await ctx.db.transaction(async tx => {
     const rules = await rulesOf(tx, userId);
-    const rows = await tx.query<Row>(`SELECT ${ITEM_COLUMNS} FROM agenda_items WHERE user_id = $1 AND category_locked = FALSE FOR UPDATE`, [userId]);
+    const rows = await tx.query<Row>(`SELECT ${ITEM_COLUMNS} FROM agenda_items WHERE user_id = $1 AND category_locked = FALSE ORDER BY created_at, id FOR UPDATE`, [userId]);
     let updated = 0;
     for (const item of rows.map(mapItem)) {
       const categoryId = classify(item, rules);
@@ -504,8 +593,25 @@ export async function systemCounters(ctx: AppContext) {
   const rows = await ctx.db.query<Row>(
     `SELECT (SELECT COUNT(*)::int FROM users) AS users, (SELECT COUNT(*)::int FROM users WHERE is_active) AS active_users,
        (SELECT COUNT(*)::int FROM agenda_items) AS items, (SELECT COUNT(*)::int FROM user_sessions WHERE expires_at > $1) AS sessions,
-       (SELECT COUNT(*)::int FROM category_rules) AS rules`,
-    [ctx.now().toISOString()]);
-  return { users: Number(rows[0].users), activeUsers: Number(rows[0].active_users), items: Number(rows[0].items),
-    sessions: Number(rows[0].sessions), rules: Number(rows[0].rules) };
+       (SELECT COUNT(*)::int FROM category_rules) AS rules,
+       (SELECT COUNT(*)::int FROM calendar_connections) AS connections,
+       (SELECT COUNT(*)::int FROM calendar_sources WHERE selected) AS sources,
+       (SELECT COUNT(*)::int FROM agenda_items WHERE source_id IS NOT NULL) AS synced_items,
+       (SELECT COUNT(*)::int FROM agenda_items WHERE sync_status = 'conflict') AS conflicts,
+       (SELECT COUNT(*)::int FROM sync_logs WHERE status = 'error' AND created_at > $2) AS sync_errors_24h`,
+    [ctx.now().toISOString(), new Date(ctx.now().getTime() - 86_400_000).toISOString()]);
+  const n = (key: string) => Number(rows[0][key]);
+  return { users: n("users"), activeUsers: n("active_users"), items: n("items"), sessions: n("sessions"), rules: n("rules"),
+    connections: n("connections"), sources: n("sources"), syncedItems: n("synced_items"), conflicts: n("conflicts"), syncErrors24h: n("sync_errors_24h") };
+}
+
+// Últimas sincronizaciones de todo el despliegue para el panel de desarrollador. Los resúmenes de error ya llegan saneados.
+export interface DevSyncLog extends SyncLogView { userEmail: string }
+export async function recentSyncLogs(ctx: AppContext, limit = 25): Promise<DevSyncLog[]> {
+  const rows = await ctx.db.query<Row>(
+    `SELECT l.id, l.user_id, l.source_id, l.source_name, l.direction, l.status, l.items_created, l.items_updated, l.items_deleted,
+       l.conflicts, l.duration_ms, l.error_summary, l.created_at, u.email AS user_email
+     FROM sync_logs l JOIN users u ON u.id = l.user_id ORDER BY l.created_at DESC, l.id LIMIT $1`,
+    [Math.max(1, Math.min(100, Math.floor(limit)))]);
+  return rows.map(row => ({ ...mapSyncLog(row, true), userEmail: String(row.user_email) }));
 }

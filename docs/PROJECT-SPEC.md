@@ -146,7 +146,7 @@ flowchart LR
 | Fase | Objetivo | Estimación orientativa | Criterio de cierre |
 |---|---|---|---|
 | **Fase 0 · Especificación** | Fijar requisitos, arquitectura y decisiones | **Completada** | Documento aprobado |
-| **Fase 1 · Fundación (Auth + PostgreSQL + Categorías + Panel Dev)** | Base multiusuario aislada en `postgres-shared` y `redis-shared` | **Ligera:** ~45–60 min *(sesión email/Google + esquema SQL + categorías + panel dev básico)* · **Completa:** ~1,5–2 h *(+ reglas automáticas + cuotas IA + tests de integración SQL completos)* | Registro/login limpio, `Modo Desarrollador` activo solo para `TIMETUCK_OWNER_EMAIL` activado con `TIMETUCK_OWNER_SECRET` y CRUD multiusuario verificado |
+| **Fase 1 · Fundación (Auth + PostgreSQL + Categorías + Panel Dev)** | Base multiusuario aislada en `postgres-shared` y `redis-shared` | **Completada y desplegada** | Registro/login limpio, `Modo Desarrollador` activo solo para `TIMETUCK_OWNER_EMAIL` activado con `TIMETUCK_OWNER_SECRET` y CRUD multiusuario verificado |
 | **Fase 2 · Conectores (`2A` Google → `2B` Notion)** | Sincronización bidireccional sobre `CalendarConnector` | **2A:** ~1,5–2 h · **2B:** ~1–1,5 h | Eventos de Google Calendar y BDs de Notion sincronizados sin duplicados y con detección de conflictos |
 | **Fase 3 · Asistente Visual + Voz** | Consultas rápidas + audio Gemini + `VoiceSynthesizer` + tarjetas | **Nivel 1 (turnos + TTS):** ~1,5–2 h · **Nivel 2 (Live API + voz clonada):** ~1 h extra | Notas de voz en español devuelven tarjetas visuales + audio y crean/editan eventos tras confirmación en 1 clic |
 | **Fase 4 · Interfaz Definitiva (*Lienzo elástico*)** | Unificar vista Hoy inspirada en la vista Hoy anterior + asistente + móvil/desktop | ~2–3 h | Cero errores consola/hidratación, 0 desbordamiento `390×844`, contraste AA en Oscuro/Claro y auditoría cruzada |
@@ -161,6 +161,20 @@ flowchart LR
 | **D2** | **Usuarios y Modo Desarrollador** | Sistema multiusuario estrictamente aislado por `user_id` para que cada visitante entre limpio, más **Panel de Desarrollador** exclusivo (`TIMETUCK_OWNER_EMAIL` + `TIMETUCK_OWNER_SECRET`) para gestionar usuarios, cuotas y flags experimentales mientras usas tus propias cuentas en privado |
 | **D3** | **Confirmación de escritura** | Lectura instantánea sin fricción; escrituras que afecten a calendarios externos muestran tarjeta de vista previa confirmable en 1 clic (configurable para tareas internas) |
 | **D4** | **Voz desde el inicio** | Entrada y salida por voz desde Fase 3 mediante audio multimodal de Gemini + puerto `VoiceSynthesizer` intercambiable (voz estándar por defecto / voz clonada activable en Modo Desarrollador), ampliable a Gemini Live API en Nivel 2 |
+
+---
+
+## 6B. Decisiones cerradas de Fase 3 (`/grill-me`)
+
+| # | Decisión | Acuerdo fijado |
+|---|---|---|
+| **D5** | **Alcance de voz** | **Nivel 1 completo**: pulsar para hablar con Gemini multimodal + tarjetas visuales + respuesta hablada TTS; **Gemini Live** manos libres continuo queda para **3B** |
+| **D6** | **Motor TTS y BYOK** | Cascada en 3 capas: clave **BYOK** opcional por usuario (`ElevenLabs` o `Gemini`, cifrada `AES-256-GCM` en PostgreSQL) → **Gemini TTS** del servidor con cuota → respaldo gratuito **Web Speech API** del navegador; `ElevenLabs` del servidor reservado al flag `voice_cloned_tts` (`developer`) |
+| **D7** | **Superficie visual** | **Concepto 4 · Híbrido**: cápsula HUD rápida (`Ctrl/Cmd+K` o 1 toque) + **bloques fantasma** proyectados in-place dentro de la agenda + **artefacto visual desplegable** para análisis, conflictos y replanificación |
+| **D8** | **Catálogo de artefactos y acciones** | 4 bloques base (radiografía/balance semanal, bloques fantasma de huecos libres, detector de conflictos, propuesta Antes/Después en 1 clic) + **replanificación en lote (*«organízame el día»*)** con casillas individuales por cambio y confirmación única |
+| **D9** | **Memoria y velocidad** | Historial persistente por usuario (`assistant_turns`) + **memoria estructurada de preferencias de agenda** visible y editable por el usuario + **carril rápido determinista (< 100 ms, 0 coste LLM)** para consultas frecuentes |
+| **D10** | **Audio y reproducción** | Silencioso por defecto (botón **«Escuchar»** bajo demanda) salvo cuando el usuario active el interruptor/preferencia **«Responder en voz alta»** o lo solicite explícitamente |
+| **D11** | **Acceso Premium y cuotas** | El asistente IA/Voz del servidor es **función Premium** (`standard` / `unlimited` / `developer`). Visitantes anónimos y cuentas gratuitas (`demo`) prueban la experiencia visual con el carril determinista (0 coste servidor) o su propia clave BYOK; el acceso Premium se habilita desde el **Panel Dev** |
 
 ---
 
