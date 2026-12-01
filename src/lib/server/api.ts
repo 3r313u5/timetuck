@@ -130,7 +130,7 @@ export const googleCallback: Handler = async (ctx, request) => {
     return redirect(result.status, result.clearCookie);
   } catch (error) {
     if (!(error instanceof HttpError)) console.error("[timetuck] fallo en el callback de Google:", error instanceof Error ? error.message : error);
-    return redirect(error instanceof HttpError ? error.code : "error", expired);
+    return redirect(error instanceof HttpError ? error.code : sync.googleFailureStatus(error), expired);
   }
 };
 export const sourceUpdate: Handler = async (ctx, request, params) => {

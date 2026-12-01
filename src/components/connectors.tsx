@@ -22,6 +22,10 @@ export function connectorCallbackMessage(status: string): { ok: boolean; text: s
     oauth_state_expired: "La autorización con Google caducó. Vuelve a intentarlo.",
     oauth_user_mismatch: "La autorización se inició con otra cuenta de TimeTuck. Vuelve a intentarlo con esta.",
     google_not_configured: "Google Calendar todavía no está configurado en el servidor.",
+    calendar_api_disabled: "La API de Google Calendar no está activada en el proyecto de Google Cloud. Actívala allí y vuelve a conectar.",
+    google_client_invalid: "Google ha rechazado las credenciales del servidor. Revisa GOOGLE_CLIENT_ID y GOOGLE_CLIENT_SECRET.",
+    oauth_code_invalid: "Google no aceptó la autorización: caducó o la URL pública del servidor no coincide con la registrada. Vuelve a intentarlo.",
+    google_error: "Google respondió con un error al conectar. Vuelve a intentarlo en unos minutos.",
   };
   return { ok: false, text: reasons[status] ?? "No se pudo conectar con Google Calendar. Inténtalo de nuevo." };
 }

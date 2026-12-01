@@ -1159,6 +1159,16 @@ export async function handleGoogleWebhook(ctx: AppContext, request: Request) {
   return { ok: true, synced: true };
 }
 
+// Traduce un fallo de Google durante el alta a un estado con nombre, para que la pantalla diga qué arreglar
+// en lugar de un «no se pudo conectar» genérico. Solo viaja el código: el detalle se queda en el registro.
+export function googleFailureStatus(error: unknown): string {
+  if (!(error instanceof GoogleApiError)) return "error";
+  if (error.oauthError === "invalid_client" || error.oauthError === "unauthorized_client") return "google_client_invalid";
+  if (error.oauthError === "invalid_grant") return "oauth_code_invalid";
+  if (error.status === 403 && /has not been used|is disabled|accessNotConfigured|SERVICE_DISABLED/i.test(error.message)) return "calendar_api_disabled";
+  return "google_error";
+}
+
 // ---------- Helpers de contexto para Webhook & OAuth ----------
 export function buildConnectorRedirect(request: Request, status: string) {
   const host = request.headers.get("x-forwarded-host")?.split(",")[0]?.trim() || request.headers.get("host")?.split(",")[0]?.trim();
