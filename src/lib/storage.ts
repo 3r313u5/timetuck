@@ -11,24 +11,25 @@ export interface CalendarRepository {
 }
 
 export function demoAgenda(today: string, zone = DEFAULT_ZONE): CalendarItem[] {
-  function meeting(id: string, title: string, day: string, from: string, to: string, certainty: Certainty): CalendarItem {
-    return { id, title, kind: "event", status: "open", certainty, schedule: {
+  // categoryId usa el slug del catálogo base. Con sesión, el cliente lo traduce a la categoría del usuario.
+  function meeting(id: string, title: string, day: string, from: string, to: string, certainty: Certainty, categoryId = "profesional"): CalendarItem {
+    return { id, title, kind: "event", status: "open", certainty, categoryId, schedule: {
       precision: "range", start: wallTimeInstant(day, from, zone), end: wallTimeInstant(day, to, zone),
       timeZone: zone, endExclusive: true,
     } };
   }
-  function task(id: string, title: string, day: string, certainty: Certainty): CalendarItem {
-    return { id, title, kind: "task", status: "open", certainty, deadline: day };
+  function task(id: string, title: string, day: string, certainty: Certainty, categoryId = "profesional"): CalendarItem {
+    return { id, title, kind: "task", status: "open", certainty, categoryId, deadline: day };
   }
   return [
     meeting("focus", "Sesión de trabajo profundo", today, "09:00", "10:30", "confirmed"),
     meeting("review", "Revisión de diseño", today, "11:00", "11:45", "confirmed"),
     meeting("planning", "Planificación del proyecto", today, "15:30", "16:15", "forecast"),
-    { id: "sprint", title: "Sprint de producto", kind: "event", status: "open", certainty: "confirmed",
+    { id: "sprint", title: "Sprint de producto", kind: "event", status: "open", certainty: "confirmed", categoryId: "profesional",
       schedule: { precision: "range", start: today, end: addDays(today, 3), timeZone: zone, endExclusive: true } },
     task("brief", "Preparar el brief creativo", today, "confirmed"),
-    task("notes", "Organizar las notas de investigación", today, "unknown"),
-    meeting("sync", "Encuentro de equipo", addDays(today, 1), "10:00", "10:30", "confirmed"),
+    task("notes", "Organizar las notas de investigación", today, "unknown", "personal"),
+    meeting("sync", "Encuentro de equipo", addDays(today, 1), "10:00", "10:30", "confirmed", "tiempo_libre"),
     task("prototype", "Compartir el prototipo", addDays(today, 2), "forecast"),
     meeting("retro", "Retrospectiva semanal", addDays(today, 3), "12:00", "12:45", "forecast"),
   ];

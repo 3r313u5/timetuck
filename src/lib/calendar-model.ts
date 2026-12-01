@@ -1,6 +1,8 @@
 export type Kind = "task" | "event";
 export type Certainty = "confirmed" | "forecast" | "unknown";
 export type Status = "open" | "done";
+export type SourceProvider = "local" | "google" | "notion";
+export const SOURCE_PROVIDERS: readonly SourceProvider[] = ["local", "google", "notion"];
 export interface Schedule {
   precision: "day" | "instant" | "range";
   start: string;
@@ -16,6 +18,10 @@ export interface CalendarItem {
   certainty: Certainty;
   schedule?: Schedule | null;
   deadline?: string | null;
+  categoryId?: string | null;
+  categoryLocked?: boolean;
+  sourceProvider?: SourceProvider;
+  sourceName?: string | null;
 }
 
 export const DEFAULT_ZONE = "Europe/Madrid";
@@ -149,6 +155,11 @@ export function isCalendarItem(raw: unknown): raw is CalendarItem {
   if (typeof i.id !== "string" || !i.id.trim() || typeof i.title !== "string" || !i.title.trim()
     || !["event", "task"].includes(i.kind ?? "") || !["open", "done"].includes(i.status ?? "")
     || !Object.hasOwn(certaintyLabels, i.certainty ?? "") || (i.deadline != null && !validDate(i.deadline))) return false;
+  // Campos opcionales de categoría y origen: ausentes o null son válidos.
+  if ((i.categoryId != null && (typeof i.categoryId !== "string" || !i.categoryId.trim()))
+    || (i.categoryLocked != null && typeof i.categoryLocked !== "boolean")
+    || (i.sourceProvider != null && !SOURCE_PROVIDERS.includes(i.sourceProvider))
+    || (i.sourceName != null && typeof i.sourceName !== "string")) return false;
   const s = i.schedule;
   if (s == null) return true;
   if (!validZone(s.timeZone) || !validDate(s.start) || typeof s.endExclusive !== "boolean"
@@ -158,4 +169,28 @@ export function isCalendarItem(raw: unknown): raw is CalendarItem {
   if (s.end == null) return true;
   if (!validDate(s.end) || validDay(s.start) !== validDay(s.end)) return false;
   return s.endExclusive ? Date.parse(s.end) > Date.parse(s.start) : Date.parse(s.end) >= Date.parse(s.start);
+}
+
+function sameSchedule(a: Schedule | null | undefined, b: Schedule | null | undefined): boolean {
+  if (a == null && b == null) return true;
+  if (a == null || b == null) return false;
+  return a.precision === b.precision
+    && a.start === b.start
+    && (a.end ?? null) === (b.end ?? null)
+    && a.timeZone === b.timeZone
+    && a.endExclusive === b.endExclusive;
+}
+
+/** Construye un PATCH mínimo con solo los campos modificados entre `current` y `next`. */
+export function diffCalendarItemPatch(current: CalendarItem, next: CalendarItem): Record<string, unknown> {
+  const patch: Record<string, unknown> = {};
+  if (next.title !== current.title) patch.title = next.title;
+  if (next.kind !== current.kind) patch.kind = next.kind;
+  if (next.status !== current.status) patch.status = next.status;
+  if (next.certainty !== current.certainty) patch.certainty = next.certainty;
+  if (!sameSchedule(current.schedule, next.schedule)) patch.schedule = next.schedule ?? null;
+  if ((next.deadline ?? null) !== (current.deadline ?? null)) patch.deadline = next.deadline ?? null;
+  // La categoría solo viaja cuando cambia: enviarla la marca como elegida a mano.
+  if ((next.categoryId ?? null) !== (current.categoryId ?? null)) patch.categoryId = next.categoryId ?? null;
+  return patch;
 }

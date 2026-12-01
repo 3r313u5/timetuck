@@ -1,0 +1,140 @@
+// Esquema SQL versionado. ensureSchema es idempotente y seguro con varias réplicas arrancando a la vez.
+import type { SqlExecutor } from "./db.ts";
+
+interface Migration { id: string; statements: string[] }
+const MIGRATIONS: Migration[] = [{
+  id: "001_phase1_foundation",
+  statements: [
+    `CREATE TABLE users (
+      id TEXT PRIMARY KEY,
+      email TEXT UNIQUE NOT NULL,
+      password_hash TEXT NOT NULL,
+      display_name TEXT NOT NULL,
+      role TEXT NOT NULL CHECK (role IN ('user','developer')),
+      is_active BOOLEAN NOT NULL DEFAULT TRUE,
+      default_zone TEXT NOT NULL DEFAULT 'Europe/Madrid',
+      theme TEXT NOT NULL DEFAULT 'dark',
+      confirm_external_writes BOOLEAN NOT NULL DEFAULT TRUE,
+      ai_quota_tier TEXT NOT NULL CHECK (ai_quota_tier IN ('demo','standard','developer','unlimited')),
+      daily_ai_limit INTEGER NOT NULL,
+      daily_voice_limit INTEGER NOT NULL,
+      voice_provider_pref TEXT NOT NULL CHECK (voice_provider_pref IN ('gemini','cloned')) DEFAULT 'gemini',
+      created_at TIMESTAMPTZ NOT NULL,
+      updated_at TIMESTAMPTZ NOT NULL
+    )`,
+    `CREATE TABLE user_sessions (
+      id TEXT PRIMARY KEY,
+      user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      token_hash TEXT UNIQUE NOT NULL,
+      expires_at TIMESTAMPTZ NOT NULL,
+      last_seen_at TIMESTAMPTZ NOT NULL,
+      created_at TIMESTAMPTZ NOT NULL
+    )`,
+    `CREATE INDEX user_sessions_user_idx ON user_sessions (user_id)`,
+    `CREATE TABLE life_categories (
+      id TEXT PRIMARY KEY,
+      user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      slug TEXT NOT NULL,
+      label TEXT NOT NULL,
+      color_token TEXT NOT NULL CHECK (color_token IN ('sky','violet','mint','peach','lime','rose')),
+      icon TEXT NOT NULL,
+      is_default BOOLEAN NOT NULL DEFAULT FALSE,
+      sort_order INTEGER NOT NULL DEFAULT 0,
+      created_at TIMESTAMPTZ NOT NULL,
+      UNIQUE (user_id, slug)
+    )`,
+    `CREATE INDEX life_categories_user_idx ON life_categories (user_id, sort_order)`,
+    `CREATE TABLE category_rules (
+      id TEXT PRIMARY KEY,
+      user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      category_id TEXT NOT NULL REFERENCES life_categories(id) ON DELETE CASCADE,
+      match_field TEXT NOT NULL CHECK (match_field IN ('title','source','attendee')),
+      match_type TEXT NOT NULL CHECK (match_type IN ('contains','prefix','exact')),
+      pattern TEXT NOT NULL,
+      priority INTEGER NOT NULL DEFAULT 100,
+      enabled BOOLEAN NOT NULL DEFAULT TRUE,
+      created_at TIMESTAMPTZ NOT NULL
+    )`,
+    `CREATE INDEX category_rules_user_idx ON category_rules (user_id, priority DESC)`,
+    `CREATE TABLE agenda_items (
+      id TEXT PRIMARY KEY,
+      user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      title TEXT NOT NULL,
+      kind TEXT NOT NULL CHECK (kind IN ('task','event')),
+      status TEXT NOT NULL CHECK (status IN ('open','done')),
+      certainty TEXT NOT NULL CHECK (certainty IN ('confirmed','forecast','unknown')),
+      category_id TEXT REFERENCES life_categories(id) ON DELETE SET NULL,
+      category_locked BOOLEAN NOT NULL DEFAULT FALSE,
+      source_provider TEXT NOT NULL DEFAULT 'local' CHECK (source_provider IN ('local','google','notion')),
+      source_name TEXT,
+      external_id TEXT,
+      external_etag TEXT,
+      schedule_precision TEXT CHECK (schedule_precision IN ('day','instant','range')),
+      schedule_start TEXT,
+      schedule_end TEXT,
+      schedule_zone TEXT,
+      schedule_end_exclusive BOOLEAN,
+      deadline TEXT,
+      created_at TIMESTAMPTZ NOT NULL,
+      updated_at TIMESTAMPTZ NOT NULL
+    )`,
+    `CREATE INDEX agenda_items_user_idx ON agenda_items (user_id, created_at)`,
+    `CREATE INDEX agenda_items_user_category_idx ON agenda_items (user_id, category_id)`,
+    `CREATE INDEX agenda_items_user_external_idx ON agenda_items (user_id, source_provider, external_id)`,
+    `CREATE TABLE quota_usage_daily (
+      user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      usage_day TEXT NOT NULL,
+      ai_requests INTEGER NOT NULL DEFAULT 0,
+      voice_requests INTEGER NOT NULL DEFAULT 0,
+      updated_at TIMESTAMPTZ NOT NULL,
+      PRIMARY KEY (user_id, usage_day)
+    )`,
+    `CREATE TABLE feature_flags (
+      key TEXT PRIMARY KEY,
+      description TEXT NOT NULL,
+      enabled_global BOOLEAN NOT NULL DEFAULT FALSE,
+      enabled_for_developers BOOLEAN NOT NULL DEFAULT FALSE,
+      updated_at TIMESTAMPTZ NOT NULL
+    )`,
+  ],
+}];
+
+export const INITIAL_FLAGS = [
+  { key: "voice_cloned_tts", description: "Voz clonada para las respuestas habladas del asistente.", enabledGlobal: false, enabledForDevelopers: true },
+  { key: "gemini_live_voice", description: "Conversación de voz en tiempo real con Gemini Live.", enabledGlobal: false, enabledForDevelopers: true },
+  { key: "notion_connector_beta", description: "Conector beta de bases de datos de Notion.", enabledGlobal: false, enabledForDevelopers: true },
+  { key: "assistant_auto_apply_internal", description: "El asistente aplica cambios internos sin vista previa.", enabledGlobal: false, enabledForDevelopers: false },
+] as const;
+
+// Clave fija del bloqueo consultivo de migraciones de TimeTuck.
+const MIGRATION_LOCK = 748_210_337;
+
+async function migrate(db: SqlExecutor) {
+  await db.transaction(async tx => {
+    // Variante transaccional de pg_advisory_lock: se libera sola al terminar la transacción,
+    // así que no puede quedar retenida en una conexión devuelta al pool.
+    await tx.query(`SELECT pg_advisory_xact_lock(${MIGRATION_LOCK})`);
+    await tx.query(`CREATE TABLE IF NOT EXISTS schema_migrations (id TEXT PRIMARY KEY, applied_at TIMESTAMPTZ NOT NULL)`);
+    const applied = new Set((await tx.query<{ id: string }>(`SELECT id FROM schema_migrations`)).map(row => row.id));
+    for (const migration of MIGRATIONS) {
+      if (applied.has(migration.id)) continue;
+      for (const statement of migration.statements) await tx.query(statement);
+      await tx.query(`INSERT INTO schema_migrations (id, applied_at) VALUES ($1, now())`, [migration.id]);
+    }
+    for (const flag of INITIAL_FLAGS) {
+      await tx.query(
+        `INSERT INTO feature_flags (key, description, enabled_global, enabled_for_developers, updated_at)
+         VALUES ($1, $2, $3, $4, now()) ON CONFLICT (key) DO NOTHING`,
+        [flag.key, flag.description, flag.enabledGlobal, flag.enabledForDevelopers]);
+    }
+  });
+}
+
+// Las llamadas concurrentes de una misma instancia esperan a la ejecución en curso.
+const running = new WeakMap<SqlExecutor, Promise<void>>();
+export function ensureSchema(db: SqlExecutor): Promise<void> {
+  const previous = running.get(db) ?? Promise.resolve();
+  const next = previous.catch(() => undefined).then(() => migrate(db));
+  running.set(db, next);
+  return next;
+}

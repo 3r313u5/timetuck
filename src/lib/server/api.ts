@@ -1,0 +1,166 @@
+// Manejadores de la API. Reciben el contexto ya resuelto, así que se prueban sin servidor HTTP.
+import { isQuotaKind } from "../quotas.ts";
+import { authenticate, clearSessionCookie, loginUser, logoutSession, normalizeEmail, registerUser, requireDeveloper, requireUser, sessionCookie } from "./auth.ts";
+import type { AppUser } from "./auth.ts";
+import type { AppContext } from "./context.ts";
+import { fingerprint } from "./crypto.ts";
+import { HttpError, assertSameOrigin, clientAddress, errorResponse, json, readJson } from "./http.ts";
+import * as repo from "./repositories.ts";
+
+export type Params = Record<string, string | string[] | undefined>;
+export type Handler = (ctx: AppContext, request: Request, params: Params) => Promise<Response>;
+
+// Punto de entrada común: comprueba el origen y convierte los errores en respuestas JSON.
+export async function dispatch(ctx: AppContext, handler: Handler, request: Request, params: Params = {}): Promise<Response> {
+  try {
+    assertSameOrigin(request);
+    return await handler(ctx, request, params);
+  } catch (error) { return errorResponse(error); }
+}
+
+function param(params: Params, name: string) {
+  const value = params[name];
+  if (typeof value !== "string" || !value || value.length > 120) throw new HttpError(404, "Recurso no encontrado.", "not_found");
+  return value;
+}
+// Lo que el propio usuario puede saber de su cuenta.
+export function publicUser(user: AppUser) {
+  return { id: user.id, email: user.email, displayName: user.displayName, role: user.role, defaultZone: user.defaultZone, theme: user.theme,
+    aiQuotaTier: user.aiQuotaTier, dailyAiLimit: user.dailyAiLimit, dailyVoiceLimit: user.dailyVoiceLimit, voiceProviderPref: user.voiceProviderPref };
+}
+// Freno de intentos por ventana. La clave se guarda como huella para no dejar correos ni IP en la caché.
+async function rateLimit(ctx: AppContext, scope: string, subject: string, max: number, windowSec: number) {
+  const count = await ctx.cache.incrWithTtl("timetuck:rate:" + scope + ":" + fingerprint(subject), windowSec);
+  if (count > max) throw new HttpError(429, "Demasiados intentos. Espera unos minutos y vuelve a probar.", "rate_limited");
+}
+
+// ---------- Sesión ----------
+// requireUser y requireDeveloper comparan además la cabecera X-TimeTuck-User con la cuenta de la cookie:
+// si una pestaña desfasada opera para otra cuenta, la petición acaba en 409 session_mismatch sin tocar datos.
+export const register: Handler = async (ctx, request) => {
+  await rateLimit(ctx, "register", clientAddress(request), 20, 3600);
+  const { user, session } = await registerUser(ctx, await readJson(request));
+  return json({ user: publicUser(user) }, 201, { "set-cookie": sessionCookie(session, request, ctx.now()) });
+};
+export const login: Handler = async (ctx, request) => {
+  const body = await readJson(request);
+  await rateLimit(ctx, "login", clientAddress(request) + "|" + normalizeEmail(body.email), 10, 300);
+  const { user, session } = await loginUser(ctx, body);
+  return json({ user: publicUser(user) }, 200, { "set-cookie": sessionCookie(session, request, ctx.now()) });
+};
+export const logout: Handler = async (ctx, request) => {
+  await logoutSession(ctx, request);
+  return json({ ok: true }, 200, { "set-cookie": clearSessionCookie(request) });
+};
+export const me: Handler = async (ctx, request) => {
+  const user = await authenticate(ctx, request);
+  return json({ backendConfigured: true, user: user ? publicUser(user) : null });
+};
+
+// ---------- Agenda ----------
+export const agendaList: Handler = async (ctx, request) => {
+  const user = await requireUser(ctx, request);
+  return json({ items: await repo.listItems(ctx, user.id) });
+};
+export const agendaCreate: Handler = async (ctx, request) => {
+  const user = await requireUser(ctx, request);
+  return json({ item: await repo.createItem(ctx, user.id, await readJson(request)) }, 201);
+};
+export const agendaGet: Handler = async (ctx, request, params) => {
+  const user = await requireUser(ctx, request);
+  return json({ item: await repo.getItem(ctx, user.id, param(params, "id")) });
+};
+export const agendaUpdate: Handler = async (ctx, request, params) => {
+  const user = await requireUser(ctx, request);
+  return json({ item: await repo.updateItem(ctx, user.id, param(params, "id"), await readJson(request)) });
+};
+export const agendaDelete: Handler = async (ctx, request, params) => {
+  const user = await requireUser(ctx, request);
+  await repo.deleteItem(ctx, user.id, param(params, "id"));
+  return json({ ok: true });
+};
+export const agendaReplace: Handler = async (ctx, request) => {
+  const user = await requireUser(ctx, request);
+  return json({ items: await repo.replaceItems(ctx, user.id, (await readJson(request)).items) });
+};
+
+// ---------- Categorías ----------
+export const categoryList: Handler = async (ctx, request) => {
+  const user = await requireUser(ctx, request);
+  return json({ categories: await repo.listCategories(ctx, user.id) });
+};
+export const categoryCreate: Handler = async (ctx, request) => {
+  const user = await requireUser(ctx, request);
+  return json({ category: await repo.createCategory(ctx, user.id, await readJson(request)) }, 201);
+};
+export const categoryGet: Handler = async (ctx, request, params) => {
+  const user = await requireUser(ctx, request);
+  return json({ category: await repo.getCategory(ctx, user.id, param(params, "id")) });
+};
+export const categoryUpdate: Handler = async (ctx, request, params) => {
+  const user = await requireUser(ctx, request);
+  return json({ category: await repo.updateCategory(ctx, user.id, param(params, "id"), await readJson(request)) });
+};
+export const categoryDelete: Handler = async (ctx, request, params) => {
+  const user = await requireUser(ctx, request);
+  await repo.deleteCategory(ctx, user.id, param(params, "id"));
+  return json({ ok: true });
+};
+
+// ---------- Reglas ----------
+export const ruleList: Handler = async (ctx, request) => {
+  const user = await requireUser(ctx, request);
+  return json({ rules: await repo.listRules(ctx, user.id) });
+};
+export const ruleCreate: Handler = async (ctx, request) => {
+  const user = await requireUser(ctx, request);
+  return json({ rule: await repo.createRule(ctx, user.id, await readJson(request)) }, 201);
+};
+export const ruleGet: Handler = async (ctx, request, params) => {
+  const user = await requireUser(ctx, request);
+  return json({ rule: await repo.getRule(ctx, user.id, param(params, "id")) });
+};
+export const ruleUpdate: Handler = async (ctx, request, params) => {
+  const user = await requireUser(ctx, request);
+  return json({ rule: await repo.updateRule(ctx, user.id, param(params, "id"), await readJson(request)) });
+};
+export const ruleDelete: Handler = async (ctx, request, params) => {
+  const user = await requireUser(ctx, request);
+  await repo.deleteRule(ctx, user.id, param(params, "id"));
+  return json({ ok: true });
+};
+export const ruleApply: Handler = async (ctx, request) => {
+  const user = await requireUser(ctx, request);
+  const result = await repo.applyRulesToItems(ctx, user.id);
+  return json({ ...result, items: await repo.listItems(ctx, user.id) });
+};
+
+// ---------- Salud y panel de desarrollador ----------
+export async function systemHealth(ctx: AppContext) {
+  let dbOk = false;
+  try { dbOk = (await ctx.db.query(`SELECT 1 AS ok`)).length === 1; } catch { /* Se informa como caída. */ }
+  return { db: { ok: dbOk, mode: ctx.db.mode }, cache: { ok: await ctx.cache.ping(), mode: ctx.cache.mode } };
+}
+export const devOverview: Handler = async (ctx, request) => {
+  await requireDeveloper(ctx, request);
+  const [health, counters, listing, flags] = [await systemHealth(ctx), await repo.systemCounters(ctx), await repo.listUsersWithUsage(ctx), await repo.listFlags(ctx)];
+  return json({ health, counters, usageDay: listing.usageDay, users: listing.users, flags });
+};
+export const devUserUpdate: Handler = async (ctx, request, params) => {
+  const actor = await requireDeveloper(ctx, request);
+  return json({ user: await repo.updateUserAsDeveloper(ctx, actor, param(params, "id"), await readJson(request)) });
+};
+export const devFlagUpdate: Handler = async (ctx, request, params) => {
+  await requireDeveloper(ctx, request);
+  return json({ flag: await repo.updateFlag(ctx, param(params, "key"), await readJson(request)) });
+};
+export const devQuotaCheck: Handler = async (ctx, request) => {
+  await requireDeveloper(ctx, request);
+  const body = await readJson(request);
+  if (typeof body.userId !== "string" || !body.userId || !isQuotaKind(body.kind)) {
+    throw new HttpError(400, "Indica userId y kind (ai o voice).", "invalid");
+  }
+  const quota = await repo.consumeQuota(ctx, body.userId, body.kind);
+  if (!quota.allowed) return json({ error: "Cuota diaria agotada para este usuario.", code: "quota_exceeded", quota }, 429);
+  return json({ quota });
+};

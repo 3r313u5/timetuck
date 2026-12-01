@@ -2,12 +2,14 @@
 import { useState } from "react";
 import { ArrowRight, CalendarArrowUp, CalendarDays, Check, ChevronRight, CircleCheck, Clock3, Focus, Layers, ListChecks, MoreHorizontal, PanelsTopLeft } from "lucide-react";
 import { addDays, certaintyLabels, dayKey, formatDay, localTime, occursOn, validDay, type CalendarItem } from "@/lib/calendar-model";
+import type { LifeCategory } from "@/lib/categories";
+import { CategoryChip } from "./categories";
 
-export type RowActions = { toggle: (id: string) => void; move: (id: string, target: string) => void };
-type ListProps = RowActions & { items: CalendarItem[]; day: string; today: string; zone: string };
+export type RowActions = { toggle: (id: string) => void; move: (id: string, target: string) => void; categorize: (id: string, categoryId: string | null) => void };
+type ListProps = RowActions & { items: CalendarItem[]; categories: LifeCategory[]; remote: boolean; day: string; today: string; zone: string };
 const shortDate = (day: string) => formatDay(day, { day: "numeric", month: "short" });
 export const isTimed = (item: CalendarItem) => item.kind === "event" && !!item.schedule && !validDay(item.schedule.start);
-export function AgendaList({ items, day, today, zone, toggle, move }: ListProps) {
+export function AgendaList({ items, categories, remote, day, today, zone, toggle, move, categorize }: ListProps) {
   const sections = [
     { title:"Eventos con horario", cls:"lavender", icon: Clock3, items: items.filter(isTimed) },
     { title:"Todo el día / bloques", cls:"peach", icon: Layers, items: items.filter(i => i.kind === "event" && !isTimed(i)) },
@@ -16,10 +18,10 @@ export function AgendaList({ items, day, today, zone, toggle, move }: ListProps)
   return <div className="sections">{sections.map(section => <section key={section.title}>
     <div className={"section-head " + section.cls}><section.icon /><h3>{section.title}</h3><span className="count">{section.items.length}</span></div>
     {!section.items.length && <p className="empty-row">Sin elementos en esta sección.</p>}
-    <div className="rows">{section.items.map((item, index) => <AgendaRow key={item.id} {...{ item, index, day, today, zone, move, toggle }} />)}</div>
+    <div className="rows">{section.items.map((item, index) => <AgendaRow key={item.id} {...{ item, index, categories, remote, day, today, zone, move, toggle, categorize }} />)}</div>
   </section>)}</div>;
 }
-export function AgendaRow({ item, index, day, today, zone, toggle, move }: Omit<ListProps,"items"> & {item: CalendarItem; index: number}) {
+export function AgendaRow({ item, index, categories, remote, day, today, zone, toggle, move, categorize }: Omit<ListProps,"items"> & {item: CalendarItem; index: number}) {
   const [expanded, setExpanded] = useState(false);
   const s = item.schedule;
   const isTask = item.kind === "task";
@@ -39,6 +41,7 @@ export function AgendaRow({ item, index, day, today, zone, toggle, move }: Omit<
   const daySuffix = (instant: string) => dayKey(instant,zone) === day ? "" : " · " + shortDate(dayKey(instant,zone));
   const baseDay = dayKey(s?.start ?? item.deadline ?? day, s?.timeZone ?? zone);
   const tomorrow = addDays(today,1);
+  const category = categories.find(c => c.id === item.categoryId);
   function reschedule(target: string) { move(item.id,target); setExpanded(false); }
   return <article className={"item " + tone + (item.status === "done" ? " done" : "")}>
     <div className="item-core">
@@ -48,13 +51,15 @@ export function AgendaRow({ item, index, day, today, zone, toggle, move }: Omit<
         aria-pressed={item.status === "done"} onClick={() => toggle(item.id)}>{item.status === "done" && <Check />}</button>
         : <span className="item-icon"><Icon /></span>}
       <div className="item-content"><strong className="item-title">{item.title}</strong>
-        <div className="item-meta"><span>{label}</span><b>·</b><span className={"badge " + item.certainty}><i />{certaintyLabels[item.certainty]}</span></div></div>
+        <div className="item-meta"><span>{label}</span><b>·</b><span className={"badge " + item.certainty}><i />{certaintyLabels[item.certainty]}</span><CategoryChip category={category} /></div></div>
       <div className="row-tools"><button className="direct-move" title="Reprogramar a mañana" aria-label={"Reprogramar a mañana: " + item.title} onClick={() => reschedule(tomorrow)}><CalendarArrowUp /></button>
         <button title="Opciones de fecha" aria-expanded={expanded} aria-label={"Opciones de fecha: " + item.title} onClick={() => setExpanded(!expanded)}><MoreHorizontal /></button></div>
     </div>
     {expanded && <div className="reschedule"><span>Reprogramar</span><button onClick={() => reschedule(tomorrow)}>Mañana <ArrowRight /></button>
       <button onClick={() => reschedule(addDays(baseDay,3))}>+3 días</button>
-      <input type="date" aria-label={"Fecha concreta para " + item.title} defaultValue={baseDay} onChange={e => { if (validDay(e.target.value)) reschedule(e.target.value); }} /></div>}
+      <input type="date" aria-label={"Fecha concreta para " + item.title} defaultValue={baseDay} onChange={e => { if (validDay(e.target.value)) reschedule(e.target.value); }} />
+      <select className="row-category" aria-label={"Categoría de " + item.title} value={category?.id ?? ""} onChange={e => { categorize(item.id, e.target.value || null); setExpanded(false); }}>
+        <option value="">{remote ? "Categoría automática" : "Sin clasificar"}</option>{categories.map(c => <option key={c.id} value={c.id}>{c.label}</option>)}</select></div>}
   </article>;
 }
 export function TaskProgress({ items, weekly }: {items: CalendarItem[]; weekly: boolean}) {

@@ -1,6 +1,6 @@
 # TimeTuck
 
-Agenda personal en español para planificar el día y consultar la semana. Incluye eventos con horario, bloques de día completo y tareas con vencimiento. La primera visita abre una agenda de ejemplo con fechas relativas al día actual en Madrid. Los cambios se guardan en el navegador.
+Agenda personal en español para planificar el día y consultar la semana. Incluye eventos con horario, bloques de día completo y tareas con vencimiento. La primera visita abre una agenda de ejemplo con fechas relativas al día actual en Madrid. Sin cuenta, los cambios se guardan en el navegador. Con cuenta, cada persona tiene un espacio propio y aislado en PostgreSQL con caché en Redis o Valkey.
 
 ## Desarrollo local
 
@@ -43,7 +43,49 @@ El dominio puro vive en [calendar-model.ts](src/lib/calendar-model.ts). Cada ele
 
 Si el contenido es ilegible, la aplicación muestra el error y conserva el original. Al confirmar el reemplazo, guarda una copia literal bajo `timetuck.v1.recovery.<uuid>` y comprueba su lectura antes de escribir la agenda nueva. Un fallo de cuota o de permisos se muestra al usuario. Las copias se pueden consultar en el almacenamiento local de las herramientas de desarrollo del navegador.
 
-Una implementación de servidor podría resolver la identidad mediante Auth y persistir los elementos en PostgreSQL. Las columnas de día civil y de instante necesitarían tipos distintos (`date` y `timestamptz`) y la zona IANA seguiría siendo explícita. Redis podría cachear las proyecciones por usuario, intervalo, zona y revisión de agenda. El modelo de calendario se reutilizaría en el servidor.
+## Cuentas, categorías y Panel Dev (Fase 1)
+
+La aplicación funciona en dos modos. Sin sesión, o si el despliegue no tiene backend, sigue siendo la demo local de `localStorage` con las tres categorías base. Con sesión, la agenda, las categorías y las reglas se leen y escriben por la API.
+
+- **Cuentas.** Registro e inicio de sesión con correo y contraseña. La contraseña se guarda con `scrypt` y sal aleatoria. La sesión es un token opaco en una cookie `HttpOnly` y `SameSite=Lax`, con `Secure` bajo HTTPS. La base de datos solo guarda su huella SHA-256.
+- **Sesiones sin caché.** Cada petición autenticada se resuelve contra PostgreSQL. Desactivar una cuenta o cerrar una sesión surte efecto en la petición siguiente, con varias réplicas y aunque Redis esté caído.
+- **Varias pestañas.** Iniciar o cerrar sesión en una pestaña actualiza las demás mediante `BroadcastChannel`, una clave de `localStorage` y una comprobación al recuperar el foco. Además, cada escritura envía la cabecera `X-TimeTuck-User` con la cuenta que la pestaña cree activa. Si la cookie ya pertenece a otra cuenta, el servidor responde `409 session_mismatch` sin tocar datos y la pestaña recarga la cuenta real.
+- **Aislamiento.** Cada consulta filtra por el `user_id` autenticado. Un recurso ajeno responde 404, también al leerlo por su identificador con `GET /api/agenda/<id>`, `/api/categories/<id>` o `/api/rules/<id>`. El servidor genera los identificadores de los elementos.
+- **Categorías de vida.** Cada cuenta nace con Profesional, Personal y Tiempo libre y puede crear categorías propias con seis colores que cumplen AA en ambos temas.
+- **Reglas automáticas.** Clasifican los elementos nuevos sin categoría según su título o su origen (el nombre del calendario o su proveedor), por prioridad y sin distinguir mayúsculas ni tildes. La prioridad `0` es válida. Una categoría elegida a mano queda bloqueada y **Aplicar reglas** no la cambia.
+- **Rol developer.** Es exclusivo de la cuenta propietaria, que ve el **Panel Dev**: estado de PostgreSQL y Redis, usuarios, cuotas diarias de IA y voz, y feature flags. El panel muestra el rol como insignia y no permite asignarlo a otras cuentas.
+- **Límite de intentos.** El registro y el inicio de sesión cuentan intentos por ventana con un script atómico en Redis. Si Redis no responde, el contador sigue en la memoria del proceso y el límite se mantiene.
+
+### Cuenta propietaria
+
+El correo no se verifica todavía, así que coincidir con `TIMETUCK_OWNER_EMAIL` no basta para ser propietario. El registro de esa dirección exige además el código de `TIMETUCK_OWNER_SECRET`, que se escribe en **Activación de propietario (opcional)** al crear la cuenta. Sin código, o si la variable falta o es débil, el registro de esa dirección responde 403.
+
+- Una cuenta que ya existía con ese correo y se registró sin código nunca asciende, ni al iniciar sesión ni desde el panel.
+- Si cambias `TIMETUCK_OWNER_EMAIL`, la cuenta que tenía el rol developer lo pierde en su siguiente petición y pasa a `user` con el nivel de cuota estándar.
+
+### Variables de entorno
+
+| Variable | Uso |
+| --- | --- |
+| `DATABASE_URL` | Cadena de conexión de PostgreSQL. Sin ella la aplicación queda en modo demo local. |
+| `DATABASE_SSL` | Opcional. `require` exige TLS verificado y `no-verify` lo acepta sin verificar. Sin valor decide `sslmode` en la cadena de conexión. |
+| `REDIS_URL` | Redis o Valkey para la caché de agenda, el reflejo de cuotas y el límite de intentos. Sin ella se usa memoria del proceso. Las sesiones no se guardan en caché. |
+| `AUTH_SECRET` | Secreto para cifrar credenciales con AES-256-GCM. Obligatorio en producción, con al menos 16 caracteres y 8 distintos sin contar los espacios de los extremos. El secreto local de desarrollo se rechaza en producción. |
+| `TIMETUCK_OWNER_EMAIL` | Correo de la cuenta propietaria. No se escribe en el código. Por sí solo no concede el rol developer. |
+| `TIMETUCK_OWNER_SECRET` | Código de activación del propietario, con las mismas exigencias que `AUTH_SECRET`. Se pide al registrar el correo anterior y se compara en tiempo constante. |
+| `TIMETUCK_PGLITE_DIR` | Solo desarrollo y pruebas, sin `DATABASE_URL`. Carpeta de datos de PGlite, o `memory` para una base en memoria. |
+
+El esquema se crea solo en el primer acceso mediante `schema_migrations`, protegido con un bloqueo consultivo de PostgreSQL. `GET /api/health` informa del estado de la base de datos y de la caché sin exponer credenciales.
+
+Para probar el backend en local sin instalar servicios:
+
+```sh
+TIMETUCK_PGLITE_DIR=memory TIMETUCK_OWNER_EMAIL=owner@example.test TIMETUCK_OWNER_SECRET=codigo-local-de-prueba-42 npm run dev
+```
+
+Crea después la cuenta `owner@example.test` escribiendo ese código en **Activación de propietario (opcional)**.
+
+PGlite es una dependencia de desarrollo. Se carga con una importación dinámica que el empaquetador ignora y no forma parte de la salida standalone ni de la imagen Docker.
 
 ## Verificación
 
@@ -54,4 +96,4 @@ npx eslint src
 npm run build
 ```
 
-Las pruebas usan `node:test` y fechas inyectadas. Cubren las cinco zonas de la interfaz, las transiciones DST, el cruce de medianoche, los límites exclusivos, la ordenación, las proyecciones diaria y semanal, la reprogramación y la recuperación de datos corruptos. La compilación de producción genera la salida standalone que consume el Dockerfile.
+Las pruebas usan `node:test` y fechas inyectadas. Cubren las cinco zonas de la interfaz, las transiciones DST, el cruce de medianoche, los límites exclusivos, la ordenación, las proyecciones diaria y semanal, la reprogramación y la recuperación de datos corruptos. También cubren categorías, reglas, cuotas y cifrado, y una integración contra PostgreSQL real con PGlite en memoria: esquema idempotente, registro con código de propietario, exclusividad y degradación del rol developer, aislamiento entre cuentas, lectura individual, revocación inmediata de sesiones, cabecera `X-TimeTuck-User`, reglas y cuotas con respuesta 429. Los adaptadores se prueban con el cliente `ioredis` real contra un servidor RESP simulado, incluido el límite de intentos con Redis caído. La compilación de producción genera la salida standalone que consume el Dockerfile.

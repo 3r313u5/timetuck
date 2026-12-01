@@ -1,6 +1,8 @@
 "use client";
 import { useSyncExternalStore } from "react";
-import { Moon, Sun } from "lucide-react";
+import { CircleUser, LogIn, LogOut, Moon, SquareTerminal, Sun, UserPlus } from "lucide-react";
+import type { AuthMode } from "./account";
+import type { Session } from "./use-session";
 
 function subscribeTheme(notify: () => void) {
   const sync = (e: StorageEvent) => {
@@ -13,7 +15,7 @@ function subscribeTheme(notify: () => void) {
   window.addEventListener("timetuck-theme", notify);
   return () => { window.removeEventListener("storage", sync); window.removeEventListener("timetuck-theme", notify); };
 }
-export function Header() {
+export function Header({ session, auth, logout, dev }: { session: Session; auth: (mode: AuthMode) => void; logout: () => void; dev: () => void }) {
   const theme = useSyncExternalStore(subscribeTheme, () => document.documentElement.dataset.theme ?? "dark", () => "dark");
   function toggle() {
     const next = theme === "dark" ? "light" : "dark";
@@ -21,9 +23,18 @@ export function Header() {
     try { localStorage.setItem("timetuck.theme", next); } catch { /* El tema funciona durante esta sesión. */ }
     window.dispatchEvent(new Event("timetuck-theme"));
   }
+  const user = session.user;
   return <header className="top"><div className="top-inner">
     <a className="brand" href="#agenda"><span className="brand-mark" aria-hidden="true" />TimeTuck<span className="brand-dot">.</span></a>
-    <nav aria-label="Apariencia">
+    <nav aria-label="Cuenta y apariencia">
+      {session.status === "ready" && session.backendConfigured && (user ? <>
+        {user.role === "developer" && <button className="chip-btn dev" onClick={dev}><SquareTerminal /><span className="keep">Panel Dev</span></button>}
+        <span className="user-chip" title={user.email}><CircleUser /><span>{user.displayName}</span></span>
+        <button className="chip-btn" onClick={logout} aria-label="Cerrar sesión" title="Cerrar sesión"><LogOut /><span>Cerrar sesión</span></button>
+      </> : <>
+        <button className="chip-btn" onClick={() => auth("login")} aria-label="Iniciar sesión" title="Iniciar sesión"><LogIn /><span>Iniciar sesión</span></button>
+        <button className="chip-btn accent" onClick={() => auth("register")}><UserPlus /><span className="keep">Crear cuenta</span></button>
+      </>)}
       <button className="theme" onClick={toggle} aria-label={"Activar tema " + (theme === "dark" ? "claro" : "oscuro")}>
         {theme === "dark" ? <Moon /> : <Sun />}<span>{theme === "dark" ? "Oscuro" : "Claro"}</span>
       </button>

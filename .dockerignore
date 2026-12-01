@@ -2,7 +2,12 @@
 .next
 node_modules
 npm-debug.log*
+debug.log
+**/debug.log
 .env*
+
+# documentación: no hace falta en el contexto de build
+docs/
 
 # python / temporales / cachés de trabajo
 **/__pycache__/

@@ -3,9 +3,10 @@ import { useEffect, useRef, useState, type FormEvent, type ReactNode } from "rea
 import { CalendarDays, CheckSquare, Plus, X } from "lucide-react";
 import { ZONES, certaintyLabels, validDay, wallTimeInstant } from "@/lib/calendar-model";
 import type { CalendarItem, Certainty, Kind } from "@/lib/calendar-model";
+import type { LifeCategory } from "@/lib/categories";
 import { errorText } from "./use-agenda";
 
-export function Modal({ title, children, close }: { title: string; children: ReactNode; close: () => void }) {
+export function Modal({ title, children, close, wide }: { title: string; children: ReactNode; close: () => void; wide?: boolean }) {
   const ref = useRef<HTMLDialogElement>(null);
   useEffect(() => {
     const dialog = ref.current!;
@@ -13,13 +14,15 @@ export function Modal({ title, children, close }: { title: string; children: Rea
     dialog.showModal();
     return () => { dialog.close(); if (trigger instanceof HTMLElement && trigger.isConnected) trigger.focus(); };
   }, []);
-  return <dialog ref={ref} aria-labelledby="modal-title" onCancel={e => { e.preventDefault(); close(); }}
+  return <dialog ref={ref} className={wide ? "roomy" : undefined} aria-labelledby="modal-title" onCancel={e => { e.preventDefault(); close(); }}
     onClick={e => { if (e.target === e.currentTarget) close(); }}>
     <div className="dialog-inner"><div className="dialog-head"><h2 id="modal-title">{title}</h2>
       <button className="icon-btn" onClick={close} aria-label="Cerrar"><X /></button></div>{children}</div>
   </dialog>;
 }
-export function NewItem({ day, zone, close, save }: { day: string; zone: string; close: () => void; save: (item: CalendarItem) => Promise<void> }) {
+export function NewItem({ day, zone, categories, remote, close, save }: {
+  day: string; zone: string; categories: LifeCategory[]; remote: boolean; close: () => void; save: (item: CalendarItem) => Promise<void>;
+}) {
   const [kind, setKind] = useState<Kind>("event");
   const [error, setError] = useState("");
   const [saving, setSaving] = useState(false);
@@ -36,6 +39,8 @@ export function NewItem({ day, zone, close, save }: { day: string; zone: string;
       const item: CalendarItem = { id: crypto.randomUUID(), title, kind, status: "open", certainty: field("certainty") as Certainty,
         schedule: { precision: time ? "instant" : "day", timeZone, start, endExclusive: false } };
       if (kind === "task" && field("deadline")) item.deadline = field("deadline");
+      // Elegirla aquí cuenta como decisión manual: las reglas no la cambiarán.
+      if (field("category")) { item.categoryId = field("category"); item.categoryLocked = true; }
       setSaving(true);
       await save(item);
       close();
@@ -50,7 +55,9 @@ export function NewItem({ day, zone, close, save }: { day: string; zone: string;
     <div className="field-pair"><label>Fecha<input name="date" type="date" defaultValue={day} required /></label>
       <label>Hora (opcional)<input name="time" type="time" aria-describedby={error ? "form-error" : undefined} /></label></div>
     <label>Zona horaria<select name="zone" defaultValue={zone}>{ZONES.map(z => <option key={z}>{z}</option>)}</select></label>
-    <label>Certeza<select name="certainty">{Object.entries(certaintyLabels).map(([v,l]) => <option value={v} key={v}>{l}</option>)}</select></label>
+    <div className="field-pair"><label>Certeza<select name="certainty">{Object.entries(certaintyLabels).map(([v,l]) => <option value={v} key={v}>{l}</option>)}</select></label>
+      <label>Categoría<select name="category" defaultValue=""><option value="">{remote ? "Automática (reglas)" : "Sin clasificar"}</option>
+        {categories.map(c => <option value={c.id} key={c.id}>{c.label}</option>)}</select></label></div>
     {kind === "task" && <label>Vencimiento (opcional)<input type="date" name="deadline" /></label>}
     {error && <p className="error" id="form-error" role="alert">{error}</p>}
     <div className="dialog-foot"><button type="button" onClick={close} className="secondary">Cancelar</button>
