@@ -1,0 +1,59 @@
+"use client";
+import { useEffect, useRef, useState, type FormEvent, type ReactNode } from "react";
+import { CalendarDays, CheckSquare, Plus, X } from "lucide-react";
+import { ZONES, certaintyLabels, validDay, wallTimeInstant } from "@/lib/calendar-model";
+import type { CalendarItem, Certainty, Kind } from "@/lib/calendar-model";
+import { errorText } from "./use-agenda";
+
+export function Modal({ title, children, close }: { title: string; children: ReactNode; close: () => void }) {
+  const ref = useRef<HTMLDialogElement>(null);
+  useEffect(() => {
+    const dialog = ref.current!;
+    const trigger = document.activeElement;
+    dialog.showModal();
+    return () => { dialog.close(); if (trigger instanceof HTMLElement && trigger.isConnected) trigger.focus(); };
+  }, []);
+  return <dialog ref={ref} aria-labelledby="modal-title" onCancel={e => { e.preventDefault(); close(); }}
+    onClick={e => { if (e.target === e.currentTarget) close(); }}>
+    <div className="dialog-inner"><div className="dialog-head"><h2 id="modal-title">{title}</h2>
+      <button className="icon-btn" onClick={close} aria-label="Cerrar"><X /></button></div>{children}</div>
+  </dialog>;
+}
+export function NewItem({ day, zone, close, save }: { day: string; zone: string; close: () => void; save: (item: CalendarItem) => Promise<void> }) {
+  const [kind, setKind] = useState<Kind>("event");
+  const [error, setError] = useState("");
+  const [saving, setSaving] = useState(false);
+  async function submit(e: FormEvent<HTMLFormElement>) {
+    e.preventDefault();
+    if (saving) return;
+    const form = new FormData(e.currentTarget);
+    const field = (name: string) => String(form.get(name) ?? "").trim();
+    try {
+      const title = field("title"), date = field("date"), time = field("time"), timeZone = field("zone");
+      if (!title) throw new Error("Escribe un título.");
+      if (!validDay(date)) throw new Error("Elige una fecha válida.");
+      const start = time ? wallTimeInstant(date, time, timeZone) : date;
+      const item: CalendarItem = { id: crypto.randomUUID(), title, kind, status: "open", certainty: field("certainty") as Certainty,
+        schedule: { precision: time ? "instant" : "day", timeZone, start, endExclusive: false } };
+      if (kind === "task" && field("deadline")) item.deadline = field("deadline");
+      setSaving(true);
+      await save(item);
+      close();
+    } catch (reason) { setError(errorText(reason)); setSaving(false); }
+  }
+  return <Modal title="Nuevo elemento" close={close}><form className="form" onSubmit={submit} onChange={() => setError("")}>
+    <div className="seg wide" role="group" aria-label="Tipo de elemento">
+      <button type="button" aria-pressed={kind === "event"} onClick={() => setKind("event")}><CalendarDays />Evento</button>
+      <button type="button" aria-pressed={kind === "task"} onClick={() => setKind("task")}><CheckSquare />Tarea</button>
+    </div>
+    <label>Título<input name="title" autoFocus required maxLength={180} placeholder="¿Qué tienes en la agenda?" /></label>
+    <div className="field-pair"><label>Fecha<input name="date" type="date" defaultValue={day} required /></label>
+      <label>Hora (opcional)<input name="time" type="time" aria-describedby={error ? "form-error" : undefined} /></label></div>
+    <label>Zona horaria<select name="zone" defaultValue={zone}>{ZONES.map(z => <option key={z}>{z}</option>)}</select></label>
+    <label>Certeza<select name="certainty">{Object.entries(certaintyLabels).map(([v,l]) => <option value={v} key={v}>{l}</option>)}</select></label>
+    {kind === "task" && <label>Vencimiento (opcional)<input type="date" name="deadline" /></label>}
+    {error && <p className="error" id="form-error" role="alert">{error}</p>}
+    <div className="dialog-foot"><button type="button" onClick={close} className="secondary">Cancelar</button>
+      <button className="primary" type="submit" disabled={saving}><Plus />Añadir {kind === "task" ? "tarea" : "evento"}</button></div>
+  </form></Modal>;
+}
