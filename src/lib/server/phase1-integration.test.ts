@@ -64,6 +64,7 @@ before(async () => {
     mode: memory.mode, get: key => memory.get(key), del: key => memory.del(key), delByPrefix: prefix => memory.delByPrefix(prefix), ping: () => memory.ping(),
     set: (key, value, ttl) => { writtenKeys.add(key); return memory.set(key, value, ttl); },
     incrWithTtl: (key, ttl) => { writtenKeys.add(key); return memory.incrWithTtl(key, ttl); },
+    acquireLock: (key, ttl) => memory.acquireLock(key, ttl), releaseLock: (key, token) => memory.releaseLock(key, token),
   };
   ctx = { db: await createPgliteExecutor(), cache, now: () => new Date() };
 });
@@ -73,18 +74,18 @@ test("1. ensureSchema es idempotente y conserva los cambios de flags", async () 
   await Promise.all([ensureSchema(ctx.db), ensureSchema(ctx.db)]);
   await ctx.db.query(`UPDATE feature_flags SET enabled_global = TRUE WHERE key = 'gemini_live_voice'`);
   await ensureSchema(ctx.db);
-  assert.deepEqual(await ctx.db.query(`SELECT id FROM schema_migrations`), [{ id: "001_phase1_foundation" }]);
+  assert.deepEqual(await ctx.db.query(`SELECT id FROM schema_migrations ORDER BY id`), [{ id: "001_phase1_foundation" }, { id: "002_phase2a_google_calendar" }]);
   const flags = await ctx.db.query<{ key: string; enabled_global: boolean; enabled_for_developers: boolean }>(
     `SELECT key, enabled_global, enabled_for_developers FROM feature_flags ORDER BY key`);
   assert.deepEqual(flags.map(f => f.key), INITIAL_FLAGS.map(f => f.key).sort());
   assert.deepEqual(flags.map(f => [f.key, f.enabled_global, f.enabled_for_developers]), [
-    ["assistant_auto_apply_internal", false, false], ["gemini_live_voice", true, true],
+    ["assistant_auto_apply_internal", false, false], ["gemini_live_voice", true, true], ["google_watch_webhooks", true, true],
     ["notion_connector_beta", false, true], ["voice_cloned_tts", false, true]]);
   await ctx.db.query(`UPDATE feature_flags SET enabled_global = FALSE WHERE key = 'gemini_live_voice'`);
   const tables = await ctx.db.query<{ table_name: string }>(
     `SELECT table_name FROM information_schema.tables WHERE table_schema = 'public' ORDER BY table_name`);
-  assert.deepEqual(tables.map(t => t.table_name), ["agenda_items", "category_rules", "feature_flags", "life_categories",
-    "quota_usage_daily", "schema_migrations", "user_sessions", "users"]);
+  assert.deepEqual(tables.map(t => t.table_name), ["agenda_items", "calendar_connections", "calendar_sources", "category_rules", "feature_flags",
+    "life_categories", "quota_usage_daily", "schema_migrations", "sync_logs", "user_sessions", "users"]);
   assert.deepEqual(await api.systemHealth(ctx), { db: { ok: true, mode: "pglite" }, cache: { ok: true, mode: "memory" } });
 });
 
@@ -358,7 +359,7 @@ test("4. desactivar una cuenta revoca al instante sus sesiones, sin caché de se
   // El panel lista usuarios sin datos sensibles.
   const overview = await call(api.devOverview, { cookie: owner.cookie });
   assert.equal(overview.status, 200);
-  assert.ok(overview.body.users.length >= 3 && overview.body.flags.length === 4 && overview.body.counters.users >= 3);
+  assert.ok(overview.body.users.length >= 3 && overview.body.flags.length === 5 && overview.body.counters.users >= 3);
   assert.ok(!/password|scrypt|token_hash/i.test(JSON.stringify(overview.body)));
   const flag = await call(api.devFlagUpdate, { cookie: owner.cookie, method: "PATCH", params: { key: "voice_cloned_tts" }, body: { enabledGlobal: true } });
   assert.deepEqual([flag.status, flag.body.flag.enabledGlobal, flag.body.flag.enabledForDevelopers], [200, true, true]);

@@ -20,8 +20,14 @@ export function Modal({ title, children, close, wide }: { title: string; childre
       <button className="icon-btn" onClick={close} aria-label="Cerrar"><X /></button></div>{children}</div>
   </dialog>;
 }
-export function NewItem({ day, zone, categories, remote, close, save }: {
-  day: string; zone: string; categories: LifeCategory[]; remote: boolean; close: () => void; save: (item: CalendarItem) => Promise<void>;
+export function Switch({ checked, label, disabled, toggle }: { checked: boolean; label: string; disabled?: boolean; toggle: () => void }) {
+  return <button type="button" role="switch" className="switch" aria-checked={checked} aria-label={label} disabled={disabled} onClick={toggle}><i /></button>;
+}
+// targets son los calendarios conectados en los que se puede escribir. Elegir uno crea el evento también allí.
+export type ItemTarget = { id: string; label: string };
+export function NewItem({ day, zone, categories, remote, targets = [], close, save }: {
+  day: string; zone: string; categories: LifeCategory[]; remote: boolean; targets?: ItemTarget[]; close: () => void;
+  save: (item: CalendarItem, sourceId: string | null) => Promise<void>;
 }) {
   const [kind, setKind] = useState<Kind>("event");
   const [error, setError] = useState("");
@@ -42,7 +48,7 @@ export function NewItem({ day, zone, categories, remote, close, save }: {
       // Elegirla aquí cuenta como decisión manual: las reglas no la cambiarán.
       if (field("category")) { item.categoryId = field("category"); item.categoryLocked = true; }
       setSaving(true);
-      await save(item);
+      await save(item, kind === "event" ? field("target") || null : null);
       close();
     } catch (reason) { setError(errorText(reason)); setSaving(false); }
   }
@@ -59,6 +65,8 @@ export function NewItem({ day, zone, categories, remote, close, save }: {
       <label>Categoría<select name="category" defaultValue=""><option value="">{remote ? "Automática (reglas)" : "Sin clasificar"}</option>
         {categories.map(c => <option value={c.id} key={c.id}>{c.label}</option>)}</select></label></div>
     {kind === "task" && <label>Vencimiento (opcional)<input type="date" name="deadline" /></label>}
+    {kind === "event" && targets.length > 0 && <label>Guardar en<select name="target" defaultValue="">
+      <option value="">Solo en TimeTuck</option>{targets.map(t => <option value={t.id} key={t.id}>{t.label}</option>)}</select></label>}
     {error && <p className="error" id="form-error" role="alert">{error}</p>}
     <div className="dialog-foot"><button type="button" onClick={close} className="secondary">Cancelar</button>
       <button className="primary" type="submit" disabled={saving}><Plus />Añadir {kind === "task" ? "tarea" : "evento"}</button></div>

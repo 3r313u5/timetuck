@@ -3,13 +3,15 @@ import { useSyncExternalStore } from "react";
 import { diffCalendarItemPatch, type CalendarItem } from "@/lib/calendar-model";
 import { DEFAULT_CATEGORIES } from "@/lib/categories";
 import type { CategoryRule, LifeCategory } from "@/lib/categories";
+import type { CalendarSourceView, ConnectorStateView } from "@/lib/connectors";
 import { BrowserCalendarRepository, STORAGE_KEY, type CalendarRepository } from "@/lib/storage";
-import { api, getSession, onSessionChange, startSession } from "./use-session";
+import { ApiError, api, getSession, onSessionChange, startSession } from "./use-session";
 
 // Modo dual. Sin sesión la agenda vive en localStorage. Con sesión, en la API (PostgreSQL y Redis).
-type Snapshot = { items: CalendarItem[]; categories: LifeCategory[]; rules: CategoryRule[]; error: string; ready: boolean; remote: boolean };
+// connectors es null sin sesión, o si el estado de los conectores no se pudo leer: la agenda funciona igual.
+type Snapshot = { items: CalendarItem[]; categories: LifeCategory[]; rules: CategoryRule[]; connectors: ConnectorStateView | null; error: string; ready: boolean; remote: boolean };
 const LOCAL_CATEGORIES: LifeCategory[] = [...DEFAULT_CATEGORIES];
-const initial: Snapshot = { items: [], categories: LOCAL_CATEGORIES, rules: [], error: "", ready: false, remote: false };
+const initial: Snapshot = { items: [], categories: LOCAL_CATEGORIES, rules: [], connectors: null, error: "", ready: false, remote: false };
 let snapshot = initial;
 let generation = 0;
 const listeners = new Set<() => void>();
@@ -40,7 +42,7 @@ async function remoteCall<T>(path: string, init: { method?: string; body?: unkno
 async function localTransaction(operation: (repo: CalendarRepository) => ReturnType<CalendarRepository["load"]>) {
   const run = async () => {
     const items = await operation(repository());
-    if (!remote()) publish({ items, categories: LOCAL_CATEGORIES, rules: [], ready: true, error: "", remote: false });
+    if (!remote()) publish({ items, categories: LOCAL_CATEGORIES, rules: [], connectors: null, ready: true, error: "", remote: false });
   };
   if (navigator.locks) await navigator.locks.request(STORAGE_KEY, run);
   else await run();
@@ -54,10 +56,11 @@ async function refresh() {
   if (account !== owner) { account = owner; publish({ ...initial, remote: isRemote }); }
   try {
     if (!isRemote) { await localTransaction(repo => repo.load()); return; }
-    const [agenda, categories, rules] = await Promise.all([
-      api<{ items: CalendarItem[] }>("/api/agenda"), api<{ categories: LifeCategory[] }>("/api/categories"), api<{ rules: CategoryRule[] }>("/api/rules")]);
+    const [agenda, categories, rules, connectors] = await Promise.all([
+      api<{ items: CalendarItem[] }>("/api/agenda"), api<{ categories: LifeCategory[] }>("/api/categories"), api<{ rules: CategoryRule[] }>("/api/rules"),
+      api<ConnectorStateView>("/api/connectors").catch(() => null)]);
     // Si la sesión cambió durante la carga, manda la petición más reciente.
-    if (current === generation) publish({ items: agenda.items, categories: categories.categories, rules: rules.rules, error: "", ready: true, remote: true });
+    if (current === generation) publish({ items: agenda.items, categories: categories.categories, rules: rules.rules, connectors, error: "", ready: true, remote: true });
   } catch (error) {
     if (current === generation && owner === activeAccount()) publish({ ...initial, ready: true, remote: isRemote, error: errorText(error) });
   }
@@ -82,9 +85,21 @@ function subscribe(notify: () => void) {
 export function useAgenda() { return useSyncExternalStore(subscribe, () => snapshot, () => initial); }
 
 const missing = () => new Error("Este elemento ya no está en la agenda.");
-export async function addItem(item: CalendarItem) {
+const replaceOne = (item: CalendarItem) => publish({ ...snapshot, items: snapshot.items.map(i => i.id === item.id ? item : i) });
+// Un 409 sync_conflict trae el elemento ya marcado en conflicto: se pinta antes de avisar del error,
+// para que la tarjeta con «Usar Google» / «Mantener el mío» aparezca en su fila.
+async function showingConflict<T>(owner: string | null, operation: () => Promise<T>) {
+  try { return await operation(); }
+  catch (reason) {
+    const item = reason instanceof ApiError && reason.code === "sync_conflict" ? reason.data.item as CalendarItem | undefined : undefined;
+    if (item && owner === activeAccount() && owner === account) replaceOne(item);
+    throw reason;
+  }
+}
+// sourceId crea además el evento en ese calendario conectado. Sin él, el elemento vive solo en TimeTuck.
+export async function addItem(item: CalendarItem, sourceId?: string | null) {
   if (!remote()) return localTransaction(repo => repo.update(items => [...items, item]));
-  await remoteCall<{ item: CalendarItem }>("/api/agenda", { body: item }, data => publish({ ...snapshot, items: [...snapshot.items, data.item] }));
+  await remoteCall<{ item: CalendarItem }>("/api/agenda", { body: sourceId ? { ...item, sourceId } : item }, data => publish({ ...snapshot, items: [...snapshot.items, data.item] }));
 }
 export async function changeItem(id: string, transform: (item: CalendarItem) => CalendarItem) {
   if (!remote()) {
@@ -98,8 +113,22 @@ export async function changeItem(id: string, transform: (item: CalendarItem) => 
   const next = transform(current);
   const body = diffCalendarItemPatch(current, next);
   if (!Object.keys(body).length) return;
-  await remoteCall<{ item: CalendarItem }>("/api/agenda/" + encodeURIComponent(id), { method: "PATCH", body },
-    data => publish({ ...snapshot, items: snapshot.items.map(i => i.id === id ? data.item : i) }));
+  await showingConflict(activeAccount(), () => remoteCall<{ item: CalendarItem }>("/api/agenda/" + encodeURIComponent(id), { method: "PATCH", body }, data => replaceOne(data.item)));
+}
+export async function removeItem(id: string) {
+  if (!remote()) {
+    return localTransaction(repo => repo.update(items => {
+      if (!items.some(i => i.id === id)) throw missing();
+      return items.filter(i => i.id !== id);
+    }));
+  }
+  await showingConflict(activeAccount(), () => remoteCall("/api/agenda/" + encodeURIComponent(id), { method: "DELETE" },
+    () => publish({ ...snapshot, items: snapshot.items.filter(i => i.id !== id) })));
+}
+export type ConflictResolution = "keep_remote" | "keep_local";
+export async function resolveConflict(id: string, resolution: ConflictResolution) {
+  await remoteCall<{ deleted: boolean; item: CalendarItem | null }>("/api/agenda/" + encodeURIComponent(id) + "/resolve-conflict", { body: { resolution } },
+    data => data.item ? replaceOne(data.item) : publish({ ...snapshot, items: snapshot.items.filter(i => i.id !== id) }));
 }
 export async function replaceAgenda(items: CalendarItem[]) {
   if (!remote()) return localTransaction(repo => repo.replace(items));
@@ -107,6 +136,32 @@ export async function replaceAgenda(items: CalendarItem[]) {
   const bySlug = new Map(snapshot.categories.map(c => [c.slug, c.id]));
   const translated = items.map(i => ({ ...i, categoryId: i.categoryId ? bySlug.get(i.categoryId) ?? null : null }));
   await remoteCall<{ items: CalendarItem[] }>("/api/agenda/replace", { body: { items: translated } }, data => publish({ ...snapshot, items: data.items }));
+}
+
+// ---------- Conectores de calendario ----------
+export async function refreshConnectors() {
+  await remoteCall<ConnectorStateView>("/api/connectors", {}, connectors => publish({ ...snapshot, connectors }));
+}
+// Lleva el navegador a la pantalla de consentimiento de Google. La vuelta entra por /api/connectors/google/callback.
+export async function connectGoogle() {
+  const { authUrl } = await api<{ authUrl: string }>("/api/connectors/google/start", { method: "POST", body: {} });
+  window.location.assign(authUrl);
+}
+export async function disconnectConnector(id: string, removeItems: boolean) {
+  await api("/api/connectors/" + encodeURIComponent(id) + (removeItems ? "?removeItems=1" : ""), { method: "DELETE" });
+  await refresh();
+}
+export type SourceSettings = Partial<Pick<CalendarSourceView, "selected" | "syncMode" | "defaultCategoryId">>;
+// Activar un calendario lo importa en el momento, así que también se recarga la agenda.
+export async function updateSource(id: string, settings: SourceSettings) {
+  await api("/api/connectors/sources/" + encodeURIComponent(id), { method: "PATCH", body: settings });
+  await refresh();
+}
+export async function syncNow() {
+  type Reply = { synced: number; errors: { sourceId: string; message: string }[]; items: CalendarItem[] };
+  try {
+    return await remoteCall<Reply>("/api/connectors/sync", { body: {} }, data => publish({ ...snapshot, items: data.items }));
+  } finally { await refreshConnectors().catch(() => { /* El estado se recarga en la siguiente visita. */ }); }
 }
 
 export type CategoryFields = Pick<LifeCategory, "label" | "colorToken" | "icon">;

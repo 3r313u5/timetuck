@@ -1,4 +1,5 @@
 // Caché clave-valor con TTL. Redis o Valkey cuando hay REDIS_URL y memoria del proceso en caso contrario.
+import { randomUUID } from "node:crypto";
 import { Redis } from "ioredis";
 
 export interface CacheStore {
@@ -9,6 +10,9 @@ export interface CacheStore {
   delByPrefix(prefix: string): Promise<void>;
   // Incrementa un contador. El TTL se fija al crearlo y delimita la ventana.
   incrWithTtl(key: string, ttlSec: number): Promise<number>;
+  // Adquiere un bloqueo exclusivo temporal y devuelve el token para liberarlo, o null si ya está ocupado.
+  acquireLock(key: string, ttlSec: number): Promise<string | null>;
+  releaseLock(key: string, token: string): Promise<void>;
   ping(): Promise<boolean>;
   close?(): Promise<void>;
 }
@@ -43,6 +47,17 @@ export class MemoryCacheStore implements CacheStore {
     this.entries.set(key, { value: String(next), expiresAt: entry?.expiresAt ?? this.clock() + Math.max(1, ttlSec) * 1000 });
     return next;
   }
+  async acquireLock(key: string, ttlSec: number) {
+    this.prune();
+    if (this.live(key)) return null;
+    const token = randomUUID();
+    this.entries.set(key, { value: token, expiresAt: this.clock() + Math.max(1, ttlSec) * 1000 });
+    return token;
+  }
+  async releaseLock(key: string, token: string) {
+    const entry = this.live(key);
+    if (entry?.value === token) this.entries.delete(key);
+  }
   async ping() { return true; }
 }
 
@@ -52,6 +67,8 @@ export const INCR_WITH_TTL_SCRIPT = `local c = redis.call('INCR', KEYS[1])
 local ttl = redis.call('TTL', KEYS[1])
 if c == 1 or ttl < 0 then redis.call('EXPIRE', KEYS[1], ARGV[1]) end
 return c`;
+
+export const RELEASE_LOCK_SCRIPT = `if redis.call('GET', KEYS[1]) == ARGV[1] then return redis.call('DEL', KEYS[1]) else return 0 end`;
 
 // Un fallo transitorio de Redis degrada a "sin caché": las lecturas devuelven null y las escrituras se omiten.
 // Tras un fallo, la caché se salta durante unos segundos para que las peticiones no esperen a un Redis caído.
@@ -117,6 +134,21 @@ export class RedisCacheStore implements CacheStore {
     const local = await this.rateFallback.incrWithTtl(key, ttl);
     const shared = await this.safe<number | null>(null, async () => Number(await this.client.eval(INCR_WITH_TTL_SCRIPT, 1, key, ttl)));
     return shared === null || !Number.isFinite(shared) ? local : Math.max(shared, local);
+  }
+  async acquireLock(key: string, ttlSec: number) {
+    const ttl = Math.max(1, Math.floor(ttlSec));
+    const token = randomUUID();
+    const status = await this.safe<"ok" | "busy" | "down">("down", async () => {
+      const res = await this.client.set(key, token, "EX", ttl, "NX");
+      return res === "OK" ? "ok" : "busy";
+    });
+    if (status === "ok") return token;
+    if (status === "busy") return null;
+    return this.rateFallback.acquireLock("lock:" + key, ttl);
+  }
+  async releaseLock(key: string, token: string) {
+    await this.rateFallback.releaseLock("lock:" + key, token);
+    await this.safe<void>(undefined, async () => { await this.client.eval(RELEASE_LOCK_SCRIPT, 1, key, token); });
   }
   // La comprobación de salud siempre consulta de verdad. Si responde, la caché vuelve a usarse.
   ping() { return this.safe(false, async () => (await this.client.ping()) === "PONG", true); }

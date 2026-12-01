@@ -1,9 +1,11 @@
 "use client";
 import { useEffect, useState } from "react";
-import { Activity, Database, Flag, Gauge, RefreshCw, Server, Users } from "lucide-react";
+import { Activity, Database, Flag, Gauge, History, RefreshCw, Server, Users } from "lucide-react";
+import type { SyncLogView } from "@/lib/connectors";
 import { QUOTA_TIERS, VOICE_PROVIDERS, tierLabels } from "@/lib/quotas";
 import type { QuotaDecision, QuotaKind, QuotaTier, Role, VoiceProvider } from "@/lib/quotas";
-import { Modal } from "./dialogs";
+import { SyncLogList } from "./connectors";
+import { Modal, Switch } from "./dialogs";
 import { errorText } from "./use-agenda";
 import { ApiError, api } from "./use-session";
 
@@ -15,14 +17,11 @@ interface DevUser {
 interface DevFlag { key: string; description: string; enabledGlobal: boolean; enabledForDevelopers: boolean }
 interface Overview {
   health: { db: { ok: boolean; mode: string }; cache: { ok: boolean; mode: string } };
-  counters: { users: number; activeUsers: number; items: number; sessions: number; rules: number };
-  usageDay: string; users: DevUser[]; flags: DevFlag[];
+  counters: { users: number; activeUsers: number; items: number; sessions: number; rules: number;
+    connections?: number; sources?: number; syncedItems?: number; conflicts?: number; syncErrors24h?: number };
+  usageDay: string; users: DevUser[]; flags: DevFlag[]; recentSyncLogs?: (SyncLogView & { userEmail?: string })[];
 }
 const modeLabels: Record<string, string> = { postgres: "PostgreSQL", pglite: "PGlite local", redis: "Redis / Valkey", memory: "Memoria del proceso" };
-
-function Switch({ checked, label, disabled, toggle }: { checked: boolean; label: string; disabled?: boolean; toggle: () => void }) {
-  return <button role="switch" className="switch" aria-checked={checked} aria-label={label} disabled={disabled} onClick={toggle}><i /></button>;
-}
 
 export function DevPanel({ selfId, close }: { selfId: string; close: () => void }) {
   const [data, setData] = useState<Overview | null>(null);
@@ -81,7 +80,10 @@ export function DevPanel({ selfId, close }: { selfId: string; close: () => void 
             <span>{data.health.cache.ok ? "Operativo" : "Sin conexión"} · {modeLabels[data.health.cache.mode] ?? data.health.cache.mode}</span></div></div>
         </div>
         <dl className="counters"><div><dt>Usuarios</dt><dd>{data.counters.users}</dd></div><div><dt>Activos</dt><dd>{data.counters.activeUsers}</dd></div>
-          <div><dt>Sesiones</dt><dd>{data.counters.sessions}</dd></div><div><dt>Elementos</dt><dd>{data.counters.items}</dd></div><div><dt>Reglas</dt><dd>{data.counters.rules}</dd></div></dl>
+          <div><dt>Sesiones</dt><dd>{data.counters.sessions}</dd></div><div><dt>Elementos</dt><dd>{data.counters.items}</dd></div><div><dt>Reglas</dt><dd>{data.counters.rules}</dd></div>
+          <div><dt>Conexiones</dt><dd>{data.counters.connections ?? 0}</dd></div><div><dt>Calendarios</dt><dd>{data.counters.sources ?? 0}</dd></div>
+          <div><dt>Sincronizados</dt><dd>{data.counters.syncedItems ?? 0}</dd></div><div><dt>Conflictos</dt><dd>{data.counters.conflicts ?? 0}</dd></div>
+          <div><dt>Errores 24 h</dt><dd>{data.counters.syncErrors24h ?? 0}</dd></div></dl>
       </section>
       <section className="manage"><h3><Users />Usuarios y cuotas</h3>
         <p className="hint">Consumo del día {data.usageDay} (UTC). Los cambios se aplican al instante.</p>
@@ -112,6 +114,9 @@ export function DevPanel({ selfId, close }: { selfId: string; close: () => void 
               <button className="secondary" disabled={!user.isActive} onClick={() => testQuota(user, "voice")}>Probar voz</button></div>
           </article>;
         })}</div>
+      </section>
+      <section className="manage"><h3><History />Sincronizaciones recientes</h3>
+        <SyncLogList logs={data.recentSyncLogs ?? []} empty="Todavía no se ha sincronizado ningún calendario." />
       </section>
       <section className="manage"><h3><Flag />Feature flags</h3>
         <ul className="flag-list">{data.flags.map(flag => <li key={flag.key}>
