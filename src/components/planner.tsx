@@ -1,6 +1,6 @@
 "use client";
 import { useState } from "react";
-import { AlignLeft, CalendarCheck, CalendarDays, CalendarRange, Check, ChevronDown, ChevronLeft, ChevronRight, Clock3, Code2, Database, Globe2, Layers, ListChecks, Plus, RotateCcw, SlidersHorizontal, Trash2 } from "lucide-react";
+import { AlignLeft, CalendarCheck, CalendarDays, CalendarRange, Check, ChevronDown, ChevronLeft, ChevronRight, Clock3, Code2, Database, Globe2, Layers, ListChecks, Plus, RotateCcw, SlidersHorizontal, Sparkles, Trash2 } from "lucide-react";
 import { DEFAULT_ZONE, ZONES, addDays, certaintyLabels, dayKey, formatDay, itemsForDay, itemsForWeek, moveToDay, validDay } from "@/lib/calendar-model";
 import type { CalendarItem, Certainty, Kind, Status } from "@/lib/calendar-model";
 import { demoAgenda } from "@/lib/storage";
@@ -112,7 +112,7 @@ export function Planner() {
         <p><strong>Intervalos.</strong> Las fechas de día completo conservan su día civil. Con <code>endExclusive</code>, el instante o la fecha de fin queda fuera del bloque.</p>
         <p><strong>Persistencia.</strong> CalendarRepository aísla el modelo del almacenamiento local. Una evolución con Auth podría guardar agendas por usuario en PostgreSQL y cachear consultas en Redis.</p>
       </div></details>
-    </main><footer><span><span className="tiny-mark"/>TimeTuck</span><span>Daniel Martín <b>/</b> @3r313u5</span></footer>
+    </main><footer><span><span className="tiny-mark"/>TimeTuck</span><a className="made-by" href="https://portfolio.51.170.62.89.sslip.io" target="_blank" rel="noreferrer" aria-label="Made by DM · Landing page"><span>Made by</span><span className="made-by-mark" aria-hidden="true"><Sparkles /></span><strong>DM</strong></a></footer>
     {dialog === "new" && <NewItem day={day} zone={zone} close={() => setDialog(null)} save={async item => {
       await save(current => [...current,item], "Elemento añadido.");
       if (item.schedule) setPicked(dayKey(item.schedule.start,zone) === today ? "" : dayKey(item.schedule.start,zone));

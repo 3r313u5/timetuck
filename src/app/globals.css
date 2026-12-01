@@ -174,6 +174,11 @@ summary svg:last-child {margin-left:auto;width:14px;} details[open]>summary svg:
 footer {padding:20px 0 25px;color:var(--dim);font:11px var(--code);}
 footer>span {gap:7px;}footer b {font-weight:400;}
 .tiny-mark {width:17px;height:17px;}
+.made-by {display:inline-flex;align-items:center;gap:6px;padding:4px 9px 4px 10px;border:1px solid var(--line);border-radius:999px;background:var(--surface);color:var(--muted);text-decoration:none;font:500 11px/1.2 var(--code);transition:border-color .15s,color .15s;}
+.made-by:hover {border-color:var(--lime-border);color:var(--text);}
+.made-by strong {color:var(--text);font-weight:650;}
+.made-by-mark {display:grid;place-items:center;width:16px;height:16px;border-radius:999px;background:linear-gradient(135deg,#38bdf8,#a78bfa,#fb7185);color:#06080f;flex:none;}
+.made-by-mark svg {width:10px;height:10px;}
 .empty,.empty-row,.week-empty {padding:17px;border:1px dashed var(--line);border-radius:9px;color:var(--muted);font-size:13px;}
 .empty {text-align:center;padding:35px 15px;}
 .empty>svg {color:var(--lime);width:30px;height:30px;}
