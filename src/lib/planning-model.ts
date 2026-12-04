@@ -19,12 +19,17 @@ export interface Reservation extends Interval {
 }
 export interface SourceCoverage {
   id: string; name: string; selected: boolean; countsForAvailability: boolean;
+  // La conexión puede estar suspendida aunque la fuente siga seleccionada.
+  // Las proyecciones antiguas sin active conservan el comportamiento de selected.
+  active?: boolean;
   timeZone: string | null; lastSyncedAt: string | null; lastError: string | null;
   coverage: Interval | null; refreshPending: boolean;
 }
 export interface PublicationView {
   reservationId: string; sourceId: string | null; calendarName: string;
   state: "synced" | "pending" | "conflict" | "error"; writable: boolean;
+  // Sumar a la ocupación local incluso cuando la fuente publicada esté excluida.
+  conflictIntervals?: Interval[];
 }
 export interface PlanningSnapshot {
   items: CalendarItem[]; reservations: Reservation[]; preferences: PlanningPreferences;
@@ -33,6 +38,8 @@ export interface PlanningSnapshot {
 export interface SearchRequest {
   day: string; timeZone: string; durationMinutes: number; minimumMinutes: number;
   windows?: WeeklyWindow[]; taskId?: string | null;
+  // Para una reserva independiente. Con taskId se copian título y ámbito de la tarea.
+  title?: string; categoryId?: string | null;
 }
 export interface ReplanRequest {
   day: string; timeZone: string; taskIds: string[]; minimumMinutes: number; windows?: WeeklyWindow[];
