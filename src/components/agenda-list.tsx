@@ -1,6 +1,6 @@
 "use client";
-import { useState } from "react";
-import { ArrowRight, CalendarArrowUp, CalendarDays, CalendarSync, Check, ChevronRight, CircleCheck, Clock3, Focus, Layers, ListChecks, MoreHorizontal, PanelsTopLeft, Trash2, TriangleAlert } from "lucide-react";
+import { useState, type ReactNode } from "react";
+import { ArrowRight, CalendarArrowUp, CalendarDays, CalendarSync, Check, ChevronRight, CircleCheck, Clock3, Focus, Layers, ListChecks, MoreHorizontal, PanelsTopLeft, Pin, Trash2, TriangleAlert } from "lucide-react";
 import { addDays, certaintyLabels, dayKey, formatDay, localTime, occursOn, validDay, type CalendarItem, type RemoteConflictSnapshot } from "@/lib/calendar-model";
 import type { LifeCategory } from "@/lib/categories";
 import { CategoryChip } from "./categories";
@@ -10,6 +10,9 @@ export type RowActions = {
   remove: (id: string) => void; resolve: (id: string, resolution: "keep_remote" | "keep_local") => void;
   // Elementos de un calendario conectado en modo solo lectura: se ven, pero no se mueven ni se borran.
   readOnly: (item: CalendarItem) => boolean;
+  renderItem?: (item: CalendarItem) => ReactNode;
+  extraActions?: (item: CalendarItem) => ReactNode;
+  isReservation?: (item: CalendarItem) => boolean;
 };
 type ListProps = RowActions & { items: CalendarItem[]; categories: LifeCategory[]; remote: boolean; day: string; today: string; zone: string };
 const providerLabels: Record<string, string> = { google: "Google", notion: "Notion" };
@@ -20,19 +23,25 @@ function remoteWhen(remote: RemoteConflictSnapshot, zone: string) {
 }
 const shortDate = (day: string) => formatDay(day, { day: "numeric", month: "short" });
 export const isTimed = (item: CalendarItem) => item.kind === "event" && !!item.schedule && !validDay(item.schedule.start);
-export function AgendaList({ items, categories, remote, day, today, zone, toggle, move, categorize, remove, resolve, readOnly }: ListProps) {
+export function AgendaList({ items, ...props }: ListProps) {
+  const reservations = items.filter(item => props.isReservation?.(item));
   const sections = [
-    { title:"Eventos con horario", cls:"lavender", icon: Clock3, items: items.filter(isTimed) },
+    { title:"Eventos con horario", cls:"lavender", icon: Clock3, items: items.filter(item => isTimed(item) && !props.isReservation?.(item)) },
+    ...(reservations.length ? [{ title:"Reservas", cls:"mint", icon: Pin, items: reservations }] : []),
     { title:"Todo el día / bloques", cls:"peach", icon: Layers, items: items.filter(i => i.kind === "event" && !isTimed(i)) },
     { title:"Tareas y vencimientos", cls:"mint", icon: ListChecks, items: items.filter(i => i.kind === "task") },
   ];
   return <div className="sections">{sections.map(section => <section key={section.title}>
     <div className={"section-head " + section.cls}><section.icon /><h3>{section.title}</h3><span className="count">{section.items.length}</span></div>
     {!section.items.length && <p className="empty-row">Sin elementos en esta sección.</p>}
-    <div className="rows">{section.items.map((item, index) => <AgendaRow key={item.id} {...{ item, index, categories, remote, day, today, zone, move, toggle, categorize, remove, resolve, readOnly }} />)}</div>
+    <div className="rows">{section.items.map((item, index) => <AgendaEntry key={item.id} {...{ item, index, ...props }} />)}</div>
   </section>)}</div>;
 }
-export function AgendaRow({ item, index, categories, remote, day, today, zone, toggle, move, categorize, remove, resolve, readOnly }: Omit<ListProps,"items"> & {item: CalendarItem; index: number}) {
+type EntryProps = Omit<ListProps,"items"> & {item: CalendarItem; index: number};
+export function AgendaEntry(props: EntryProps) {
+  return props.renderItem?.(props.item) ?? <AgendaRow {...props} />;
+}
+export function AgendaRow({ item, index, categories, remote, day, today, zone, toggle, move, categorize, remove, resolve, readOnly, extraActions }: EntryProps) {
   const [expanded, setExpanded] = useState(false);
   const [confirming, setConfirming] = useState(false);
   const external = item.sourceProvider && item.sourceProvider !== "local" ? providerLabels[item.sourceProvider] ?? item.sourceProvider : "";
@@ -67,6 +76,7 @@ export function AgendaRow({ item, index, categories, remote, day, today, zone, t
         : <span className="item-icon"><Icon /></span>}
       <div className="item-content"><strong className="item-title">{item.title}</strong>
         <div className="item-meta"><span>{label}</span><b>·</b><span className={"badge " + item.certainty}><i />{certaintyLabels[item.certainty]}</span><CategoryChip category={category} />
+          {!isTask && item.busy === false && <span>Libre</span>}
           {external && <span className="source-chip" title={"Sincronizado con " + external + (item.sourceName ? ": " + item.sourceName : "") + (locked ? " (solo lectura)" : "")}>
             <CalendarSync />{external}{item.sourceName ? " · " + item.sourceName : ""}{locked ? " · solo lectura" : ""}</span>}</div></div>
       <div className="row-tools">{!locked && <button className="direct-move" title="Reprogramar a mañana" aria-label={"Reprogramar a mañana: " + item.title} onClick={() => reschedule(tomorrow)}><CalendarArrowUp /></button>}
@@ -84,6 +94,7 @@ export function AgendaRow({ item, index, categories, remote, day, today, zone, t
       <input type="date" aria-label={"Fecha concreta para " + item.title} defaultValue={baseDay} onChange={e => { if (validDay(e.target.value)) reschedule(e.target.value); }} /></>}
       <select className="row-category" aria-label={"Categoría de " + item.title} value={category?.id ?? ""} onChange={e => { categorize(item.id, e.target.value || null); setExpanded(false); }}>
         <option value="">{remote ? "Categoría automática" : "Sin clasificar"}</option>{categories.map(c => <option key={c.id} value={c.id}>{c.label}</option>)}</select>
+      {extraActions?.(item)}
       {!locked && (confirming
         ? <><button className="danger" onClick={() => { remove(item.id); setExpanded(false); setConfirming(false); }}><Trash2 />{external ? "Sí, también en " + external : "Sí, eliminar"}</button>
           <button onClick={() => setConfirming(false)}>Cancelar</button></>

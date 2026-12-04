@@ -51,7 +51,7 @@ export function ConnectorsPanel({ state, conflicts, manage, notify }: {
 }) {
   const [busy, setBusy] = useState(false);
   const connections = state?.connections ?? [];
-  const active = (state?.sources ?? []).filter(s => s.selected);
+  const active = (state?.sources ?? []).filter(s => s.selected && s.active !== false);
   const broken = connections.some(c => c.status !== "active") || active.some(s => s.lastError);
   const last = active.map(s => s.lastSyncedAt).filter((v): v is string => !!v).sort().at(-1) ?? null;
   async function sync() {
@@ -71,15 +71,17 @@ export function ConnectorsPanel({ state, conflicts, manage, notify }: {
       {broken && <p className="connector-alert"><TriangleAlert />Hay un problema con la sincronización. Revisa los detalles.</p>}
       <button className="secondary" disabled={busy || !active.length} onClick={sync}><RefreshCw />{busy ? "Sincronizando…" : "Sincronizar ahora"}</button>
       <button className="secondary" onClick={manage}><Settings2 />Gestionar calendarios</button>
-    </> : <>
+    </> : state ? <>
       <p className="hint">Trae tus eventos de Google Calendar y edítalos desde aquí.</p>
       <button className="secondary" onClick={manage}><Link2 />Conectar Google Calendar</button>
-    </>}
+    </> : <><p className="error" role="alert">No se pudo consultar el estado de los calendarios.</p>
+      <button className="secondary" onClick={manage}>Revisar calendarios</button></>}
   </section>;
 }
 
 function SourceRow({ source, categories, change }: { source: CalendarSourceView; categories: LifeCategory[]; change: (source: CalendarSourceView, settings: SourceSettings, message: string) => void }) {
   const writable = canWriteToAccessRole(source.accessRole);
+  const counts = source.countsForAvailability !== false;
   return <li className={"source-row" + (source.selected ? "" : " off")}>
     <div className="source-head"><div><strong>{source.name}</strong>
       <span>{source.isPrimary ? "Principal · " : ""}{writable ? "Puedes editarlo" : "Solo lectura en Google"}{source.selected ? " · última lectura: " + when(source.lastSyncedAt) : ""}</span></div>
@@ -93,6 +95,15 @@ function SourceRow({ source, categories, change }: { source: CalendarSourceView;
         onChange={e => change(source, { defaultCategoryId: e.target.value || null }, "Categoría por defecto actualizada. Se aplica en la siguiente lectura.")}>
         <option value="">Sin categoría</option>{categories.map(c => <option key={c.id} value={c.id}>{c.label}</option>)}</select></label>
     </div>}
+    {source.selected && <>
+      <label className="planning-check source-counts"><input type="checkbox" checked={counts}
+        onChange={event => change(source, { countsForAvailability: event.target.checked }, event.target.checked
+          ? "El calendario cuenta para buscar huecos." : "El calendario se mantiene visible y se excluye al buscar huecos.")} />Cuenta para buscar huecos</label>
+      <p className="hint">{source.active === false ? "Sincronización suspendida. " : ""}
+        {source.coverage ? "Cobertura del " + when(source.coverage.start) + " al " + when(source.coverage.end) : "Cobertura desconocida"}
+        {source.refreshPending && " · Actualización pendiente"}</p>
+    </>}
+    <p className="hint">{source.pendingPublications ?? 0} publicaciones pendientes · {source.publicationConflicts ?? 0} conflictos</p>
     {source.lastError && <p className="error" role="alert">{source.lastError}</p>}
   </li>;
 }

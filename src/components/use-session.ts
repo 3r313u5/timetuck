@@ -6,8 +6,11 @@ export interface SessionUser {
   id: string; email: string; displayName: string; role: Role; defaultZone: string; theme: string;
   aiQuotaTier: QuotaTier; dailyAiLimit: number; dailyVoiceLimit: number; voiceProviderPref: VoiceProvider;
 }
-export type Session = { status: "loading" | "ready"; backendConfigured: boolean; user: SessionUser | null };
-const initial: Session = { status: "loading", backendConfigured: false, user: null };
+export type Session = {
+  status: "loading" | "ready" | "error"; backendConfigured: boolean; user: SessionUser | null;
+  generation: number; message?: string;
+};
+const initial: Session = { status: "loading", backendConfigured: false, user: null, generation: 0 };
 let session = initial;
 let started = false;
 const listeners = new Set<() => void>();
@@ -50,9 +53,9 @@ function announce() {
   catch { /* Sin almacenamiento local queda la comprobación al recuperar el foco. */ }
 }
 // Cambio de sesión originado en esta pestaña: se aplica y se avisa al resto.
-function changeHere(next: Session) {
+function changeHere(next: Omit<Session, "generation">) {
   epoch += 1;
-  publish(next);
+  publish({ ...next, generation: session.generation + 1 });
   announce();
 }
 
@@ -61,10 +64,10 @@ export async function api<T>(path: string, init: { method?: string; body?: unkno
   const method = init.method ?? (init.body === undefined ? "GET" : "POST");
   const headers: Record<string, string> = {};
   if (init.body !== undefined) headers["content-type"] = "application/json";
-  // Toda escritura declara para qué cuenta cree operar esta pestaña. Si la cookie ya es de otra,
-  // el servidor responde 409 session_mismatch sin tocar datos.
+  // También protegemos las lecturas si la cookie cambió antes de recibir el aviso de otra pestaña.
   const sentAs = session.user?.id;
-  if (sentAs && method !== "GET") headers[SESSION_USER_HEADER] = sentAs;
+  const generation = session.generation;
+  if (sentAs) headers[SESSION_USER_HEADER] = sentAs;
   let response: Response;
   try {
     response = await fetch(path, {
@@ -73,11 +76,17 @@ export async function api<T>(path: string, init: { method?: string; body?: unkno
     });
   } catch { throw new ApiError(0, "No hay conexión con el servidor. Inténtalo de nuevo."); }
   const data = await response.json().catch(() => ({})) as Record<string, unknown>;
+  if (generation !== session.generation) throw new ApiError(409, "La sesión activa cambió.");
   if (!response.ok) {
-    // Sesión caducada o revocada: la interfaz vuelve al modo local y las demás pestañas se enteran.
-    if (response.status === 401 && session.user && session.user.id === sentAs && !path.startsWith("/api/auth/")) changeHere({ ...session, user: null });
-    // La cuenta activa cambió en otra pestaña: se carga la cuenta real. Quien llamó muestra el aviso.
-    if (response.status === 409 && data.code === "session_mismatch") void refreshSession();
+    if (response.status === 401 && sentAs && !path.startsWith("/api/auth/")) {
+      changeHere({ ...session, user: null, message: "La sesión ha caducado. Estás en la demo local." });
+    }
+    if (response.status === 409 && data.code === "session_mismatch") {
+      epoch += 1;
+      publish({ ...session, status: "loading", user: null, generation: generation + 1,
+        message: "La sesión cambió en otra pestaña. Comprobando la cuenta activa." });
+      void refreshSession();
+    }
     throw new ApiError(response.status, typeof data.error === "string" ? data.error : "No se pudo completar la operación.", data);
   }
   return data as T;
@@ -89,12 +98,19 @@ async function loadSession() {
   try {
     const data = await api<SessionReply>("/api/auth/me");
     if (startedAt !== epoch) return;
-    const next: Session = { status: "ready", backendConfigured: data.backendConfigured === true, user: data.user ?? null };
+    if (typeof data.backendConfigured !== "boolean" || !Object.hasOwn(data, "user")) throw new Error("Respuesta de sesión no válida.");
+    const user = data.user ?? null;
+    const changed = (user?.id ?? null) !== (session.user?.id ?? null) || session.status !== "ready";
+    const enteredDemo = !user && (session.user || (session.status === "loading" && session.backendConfigured));
+    const message = enteredDemo ? "La sesión ya no está activa. Estás en la demo local." : changed ? undefined : session.message;
+    const next: Session = { status: "ready", backendConfigured: data.backendConfigured === true, user,
+      generation: session.generation + Number(changed), message };
     // Sin cambios no se publica, para no recargar la agenda en cada vuelta a la pestaña.
     if (JSON.stringify(next) !== JSON.stringify(session)) publish(next);
   } catch {
-    // Solo la primera carga cae al modo demo. Un fallo de red al revalidar conserva la sesión conocida.
-    if (startedAt === epoch && session.status === "loading") publish({ status: "ready", backendConfigured: false, user: null });
+    if (startedAt === epoch && session.status !== "ready") {
+      publish({ ...session, status: "error", message: "No se pudo comprobar la sesión. Reintenta la conexión." });
+    }
   }
 }
 let pending: Promise<void> | null = null;
@@ -109,7 +125,7 @@ export function refreshSession(): Promise<void> {
   return pending;
 }
 function recheck() {
-  if (document.visibilityState === "visible" && !pending) void refreshSession();
+  if (document.visibilityState === "visible") void refreshSession();
 }
 export function startSession() {
   if (started || typeof window === "undefined") return;
@@ -145,5 +161,5 @@ export async function signUp(email: string, password: string, displayName: strin
 }
 export async function signOut() {
   await api("/api/auth/logout", { method: "POST" });
-  changeHere({ ...session, user: null });
+  changeHere({ ...session, user: null, message: "Sesión cerrada. Estás en la demo local." });
 }

@@ -30,6 +30,7 @@ export function NewItem({ day, zone, categories, remote, targets = [], close, sa
   save: (item: CalendarItem, sourceId: string | null) => Promise<void>;
 }) {
   const [kind, setKind] = useState<Kind>("event");
+  const [target, setTarget] = useState("");
   const [error, setError] = useState("");
   const [saving, setSaving] = useState(false);
   async function submit(e: FormEvent<HTMLFormElement>) {
@@ -44,11 +45,13 @@ export function NewItem({ day, zone, categories, remote, targets = [], close, sa
       const start = time ? wallTimeInstant(date, time, timeZone) : date;
       const item: CalendarItem = { id: crypto.randomUUID(), title, kind, status: "open", certainty: field("certainty") as Certainty,
         schedule: { precision: time ? "instant" : "day", timeZone, start, endExclusive: false } };
-      if (kind === "task" && field("deadline")) item.deadline = field("deadline");
+      if (kind === "task" && field("deadline")) { item.deadline = field("deadline"); item.deadlineZone = timeZone; }
+      if (kind === "task" && field("estimate")) item.estimateMinutes = Number(field("estimate"));
+      if (kind === "event" && !target) item.busy = form.get("busy") === "on";
       // Elegirla aquí cuenta como decisión manual: las reglas no la cambiarán.
       if (field("category")) { item.categoryId = field("category"); item.categoryLocked = true; }
       setSaving(true);
-      await save(item, kind === "event" ? field("target") || null : null);
+      await save(item, kind === "event" ? target || null : null);
       close();
     } catch (reason) { setError(errorText(reason)); setSaving(false); }
   }
@@ -64,8 +67,10 @@ export function NewItem({ day, zone, categories, remote, targets = [], close, sa
     <div className="field-pair"><label>Certeza<select name="certainty">{Object.entries(certaintyLabels).map(([v,l]) => <option value={v} key={v}>{l}</option>)}</select></label>
       <label>Categoría<select name="category" defaultValue=""><option value="">{remote ? "Automática (reglas)" : "Sin clasificar"}</option>
         {categories.map(c => <option value={c.id} key={c.id}>{c.label}</option>)}</select></label></div>
-    {kind === "task" && <label>Vencimiento (opcional)<input type="date" name="deadline" /></label>}
-    {kind === "event" && targets.length > 0 && <label>Guardar en<select name="target" defaultValue="">
+    {kind === "task" && <div className="field-pair"><label>Vencimiento (opcional)<input type="date" name="deadline" /></label>
+      <label>Estimación (min)<input type="number" step={1} min={1} max={2147483647} name="estimate" /></label></div>}
+    {kind === "event" && !target && <label className="planning-check"><input type="checkbox" name="busy" defaultChecked />Cuenta como ocupado</label>}
+    {kind === "event" && targets.length > 0 && <label>Guardar en<select name="target" value={target} onChange={event => setTarget(event.target.value)}>
       <option value="">Solo en TimeTuck</option>{targets.map(t => <option value={t.id} key={t.id}>{t.label}</option>)}</select></label>}
     {error && <p className="error" id="form-error" role="alert">{error}</p>}
     <div className="dialog-foot"><button type="button" onClick={close} className="secondary">Cancelar</button>

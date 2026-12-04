@@ -3,7 +3,7 @@ import { useEffect, useRef, type KeyboardEvent } from "react";
 import { ArrowUpRight, X } from "lucide-react";
 import { formatDay, type CalendarItem } from "@/lib/calendar-model";
 import type { LifeCategory } from "@/lib/categories";
-import { AgendaRow, isTimed, type RowActions } from "./agenda-list";
+import { AgendaEntry, isTimed, type RowActions } from "./agenda-list";
 
 export type WeekDayBucket = { day: string; items: CalendarItem[] };
 
@@ -16,7 +16,7 @@ export type WeekSelection = {
 
 export type ActivityMark = {
   id: string;
-  kind: "timed" | "block" | "task";
+  kind: "timed" | "block" | "task" | "reservation";
   done: boolean;
   forecast: boolean;
   conflict: boolean;
@@ -29,6 +29,7 @@ export type DayActivitySummary = {
   timed: number;
   blocks: number;
   tasks: number;
+  reservations: number;
 };
 
 const MAX_COMPACT_MARKS = 8;
@@ -84,16 +85,17 @@ export function resolveWeekSelection(
  * Resume la actividad de un día para las celdas compactas:
  * únicamente marcas visuales de actividad, sin títulos ni horas.
  */
-export function activityMarksForDay(items: readonly CalendarItem[]): DayActivitySummary {
+export function activityMarksForDay(items: readonly CalendarItem[], isReservation?: (item: CalendarItem) => boolean): DayActivitySummary {
   let timed = 0;
   let blocks = 0;
   let tasks = 0;
+  let reservations = 0;
   const all: ActivityMark[] = items.map(item => {
-    const kind: ActivityMark["kind"] = item.kind === "task"
-      ? (tasks++, "task")
-      : isTimed(item)
-        ? (timed++, "timed")
-        : (blocks++, "block");
+    const kind: ActivityMark["kind"] = isReservation?.(item) ? "reservation" : item.kind === "task" ? "task" : isTimed(item) ? "timed" : "block";
+    if (kind === "reservation") reservations += 1;
+    else if (kind === "task") tasks += 1;
+    else if (kind === "timed") timed += 1;
+    else blocks += 1;
     return {
       id: item.id,
       kind,
@@ -109,6 +111,7 @@ export function activityMarksForDay(items: readonly CalendarItem[]): DayActivity
     timed,
     blocks,
     tasks,
+    reservations,
   };
 }
 
@@ -122,6 +125,7 @@ function compactSummaryText(summary: DayActivitySummary, hasFilters: boolean) {
   if (summary.timed) parts.push(plural(summary.timed, "evento", "eventos"));
   if (summary.blocks) parts.push(plural(summary.blocks, "bloque", "bloques"));
   if (summary.tasks) parts.push(plural(summary.tasks, "tarea", "tareas"));
+  if (summary.reservations) parts.push(plural(summary.reservations, "reserva", "reservas"));
   return parts.join(", ");
 }
 
@@ -171,6 +175,9 @@ export function WeekCanvas({
   remove,
   resolve,
   readOnly,
+  renderItem,
+  extraActions,
+  isReservation,
 }: WeekCanvasProps) {
   const canvasRef = useRef<HTMLDivElement>(null);
   const viewportRef = useRef<HTMLDivElement>(null);
@@ -285,7 +292,7 @@ export function WeekCanvas({
     onCloseSecondary();
   }
 
-  const rowActions = { categories, remote, today, zone, toggle, move, categorize, remove, resolve, readOnly };
+  const rowActions = { categories, remote, today, zone, toggle, move, categorize, remove, resolve, readOnly, renderItem, extraActions };
 
   return (
     <div className="week-canvas" ref={canvasRef}>
@@ -294,6 +301,7 @@ export function WeekCanvas({
           <span><i className="week-mark timed" />Eventos</span>
           <span><i className="week-mark block" />Todo el día</span>
           <span><i className="week-mark task" />Tareas</span>
+          <span><i className="week-mark reservation" />Reservas</span>
         </div>
         <p className="week-hint">
           {secondaryDay
@@ -383,7 +391,7 @@ export function WeekCanvas({
                     {bucket.items.length > 0 ? (
                       <div className="rows week-day-items">
                         {bucket.items.map((item, index) => (
-                          <AgendaRow key={item.id} {...{ item, index, day: bucket.day, ...rowActions }} />
+                          <AgendaEntry key={item.id} {...{ item, index, day: bucket.day, ...rowActions }} />
                         ))}
                       </div>
                     ) : (
@@ -401,7 +409,7 @@ export function WeekCanvas({
               );
             }
 
-            const summary = activityMarksForDay(bucket.items);
+            const summary = activityMarksForDay(bucket.items, isReservation);
             const compactLabel = `${fullDate}: ${compactSummaryText(summary, hasFilters)}. ${todayInWeek ? "Abrir detalle junto a Hoy" : "Mostrar detalle del día"}`;
 
             return (
