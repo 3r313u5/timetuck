@@ -38,6 +38,7 @@ export interface PlanningSnapshot {
 export interface SearchRequest {
   day: string; timeZone: string; durationMinutes: number; minimumMinutes: number;
   windows?: WeeklyWindow[]; taskId?: string | null;
+  lateFrom?: string; reservationId?: string; // Continuación manual; la reserva conserva identidad y duración.
   // Para una reserva independiente. Con taskId se copian título y ámbito de la tarea.
   title?: string; categoryId?: string | null;
 }
@@ -53,6 +54,7 @@ export interface ProposalRow {
 export interface PlanProposal {
   rows: ProposalRow[]; remainingMinutes: number; partialSearch: boolean; warnings: string[];
   manualAlternatives: ProposalRow[];
+  lateSearches?: { taskId: string | null; reservationId: string | null; from: string; until: string }[];
 }
 export interface ConfirmRequest {
   commandId: string; request: SearchRequest | ReplanRequest; proposal: PlanProposal;
