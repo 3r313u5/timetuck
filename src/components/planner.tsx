@@ -141,9 +141,9 @@ export function Planner() {
       <div className="notice" role="status">{notice && <><Check />{notice}<button onClick={() => setNotice("")} aria-label="Cerrar aviso">×</button></>}</div>
       <div className="workspace"><div className="agenda-main">
         <div className="agenda-heading"><h2>{weekly ? "Vista semanal" : "Mi agenda"}</h2><div className="day-nav">
-          <button disabled={!day} aria-label={weekly ? "Semana anterior" : "Día anterior"} title={weekly?"Semana anterior":"Ayer / día anterior"} onClick={() => navigate(addDays(day,weekly?-7:-1))}><ChevronLeft /></button>
+          <button disabled={!day} aria-label="Día anterior" title="Día anterior" onClick={() => navigate(addDays(day,-1))}><ChevronLeft /></button>
           <button onClick={() => navigate(today)}>Hoy</button>
-          <button disabled={!day} aria-label={weekly ? "Semana siguiente" : "Día siguiente"} title={weekly?"Semana siguiente":"Mañana / día siguiente"} onClick={() => navigate(addDays(day,weekly?7:1))}><ChevronRight /></button>
+          <button disabled={!day} aria-label="Día siguiente" title="Día siguiente" onClick={() => navigate(addDays(day,1))}><ChevronRight /></button>
           <label className="jump" title="Ir a fecha exacta"><CalendarDays /><input aria-label="Ir a fecha exacta" type="date" value={day} onClick={e => { try { e.currentTarget.showPicker(); } catch { /* Selector nativo. */ } }} onChange={e => navigate(e.target.value)} /></label>
         </div></div>
         <div className="filter-bar"><div className="pills" role="group" aria-label="Tipo de elemento visible">{([["all","Todo"],["event","Eventos"],["task","Tareas"]] as const).map(([v,l]) =>
