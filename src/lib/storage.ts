@@ -35,22 +35,23 @@ export function demoAgenda(today: string, zone = DEFAULT_ZONE): CalendarItem[] {
   ];
 }
 
-function assertItems(items: unknown): asserts items is CalendarItem[] {
+export function assertCalendarItems(items: unknown): asserts items is CalendarItem[] {
   if (!Array.isArray(items) || !items.every(isCalendarItem) || new Set(items.map(i => i.id)).size !== items.length) {
     throw new Error("La agenda contiene elementos no válidos.");
   }
 }
-function decode(raw: string): CalendarItem[] {
+export function decodeLegacyAgenda(raw: string): CalendarItem[] {
   try {
     const data = JSON.parse(raw);
     if (data.version !== 1) throw new Error();
-    assertItems(data.items);
+    assertCalendarItems(data.items);
     return data.items;
   } catch {
     throw new Error("No se pudo leer la agenda guardada. El original sigue intacto. Puedes cargar la demo o vaciar la agenda para guardar una copia y continuar.");
   }
 }
 
+/** Compatibilidad con los consumidores de v1. La demo usa getDemoRepository de lib/demo. */
 export class BrowserCalendarRepository implements CalendarRepository {
   private store: Store;
   private clock: () => Date;
@@ -63,23 +64,23 @@ export class BrowserCalendarRepository implements CalendarRepository {
     catch { throw new Error("El navegador ha bloqueado la lectura del almacenamiento local."); }
   }
   private write(items: CalendarItem[]) {
-    assertItems(items);
+    assertCalendarItems(items);
     try { this.store.setItem(STORAGE_KEY, JSON.stringify({ version: 1, items })); }
     catch { throw new Error("No se ha podido guardar el cambio. Comprueba el espacio y los permisos del navegador."); }
     return items;
   }
   load() {
     const raw = this.read();
-    return raw === null ? this.write(demoAgenda(dayKey(this.clock()))) : decode(raw);
+    return raw === null ? this.write(demoAgenda(dayKey(this.clock()))) : decodeLegacyAgenda(raw);
   }
   update(change: (items: CalendarItem[]) => CalendarItem[]) {
     return this.write(change(this.load()));
   }
   replace(items: CalendarItem[]) {
-    assertItems(items);
+    assertCalendarItems(items);
     const raw = this.read();
     if (raw !== null) {
-      try { decode(raw); }
+      try { decodeLegacyAgenda(raw); }
       catch {
         const key = STORAGE_KEY + ".recovery." + crypto.randomUUID();
         try {
