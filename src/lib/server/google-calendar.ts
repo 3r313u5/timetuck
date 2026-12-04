@@ -5,9 +5,11 @@ import {
   calendarItemToGoogleEvent,
   googleEventToRemoteChange,
   remoteChangeToSnapshot,
+  GOOGLE_PUBLICATION_MARKER,
   type AccessRole,
   type CalendarConnector,
   type GoogleCalendarEventPayload,
+  type GooglePublicationEvent,
   type OAuthTokens,
   type PullChangesResult,
   type PushWriteResult,
@@ -41,6 +43,8 @@ export interface ResolvedGoogleConfig extends GoogleRuntimeConfig {
 export class GoogleApiError extends Error {
   status: number;
   oauthError?: string;
+  reason?: string;
+  retryAfter?: string;
   constructor(status: number, message: string, oauthError?: string) {
     super(message);
     this.status = status;
@@ -101,7 +105,7 @@ async function fetchJson<T>(
   fetchFn: typeof fetch,
   url: string,
   init: RequestInit = {},
-): Promise<{ status: number; data: T }> {
+): Promise<{ status: number; data: T; retryAfter?: string }> {
   const response = await fetchFn(url, {
     ...init,
     signal: init.signal ?? AbortSignal.timeout(REQUEST_TIMEOUT_MS),
@@ -111,19 +115,21 @@ async function fetchJson<T>(
   if (text) {
     try { parsed = JSON.parse(text); } catch { parsed = { message: text.slice(0, 200) }; }
   }
-  return { status: response.status, data: parsed as T };
+  return { status: response.status, data: parsed as T, retryAfter: response.headers.get("retry-after") ?? undefined };
 }
 
 function googleErrorFromPayload(status: number, data: unknown, fallback: string): GoogleApiError {
   if (data && typeof data === "object") {
-    const obj = data as { error?: string | { message?: string }; error_description?: string; message?: string };
+    const obj = data as { error?: string | { message?: string; errors?: { reason?: string }[] }; error_description?: string; message?: string };
     const oauthError = typeof obj.error === "string" ? obj.error : undefined;
     const message = (typeof obj.error === "object" && obj.error?.message)
       || obj.error_description
       || obj.message
       || oauthError
       || fallback;
-    return new GoogleApiError(status, message, oauthError);
+    const error = new GoogleApiError(status, message, oauthError);
+    if (typeof obj.error === "object") error.reason = obj.error.errors?.[0]?.reason;
+    return error;
   }
   return new GoogleApiError(status, fallback);
 }
@@ -233,6 +239,20 @@ interface EventsListResponse {
   nextSyncToken?: string;
 }
 
+export interface GooglePublicationObservation {
+  version: GooglePublicationEvent | null;
+  etag: string | null;
+  marker?: string;
+}
+
+export function publicationObservation(change: RemoteEventChange): GooglePublicationObservation {
+  return {
+    version: change.deleted ? null : change.publicationVersion ?? { title: change.title ?? "(Sin título)", schedule: change.schedule ?? null },
+    etag: change.externalEtag,
+    marker: change.publicationMarker,
+  };
+}
+
 export class GoogleCalendarConnector implements CalendarConnector {
   readonly provider = "google" as const;
   private fetchFn: typeof fetch;
@@ -245,7 +265,7 @@ export class GoogleCalendarConnector implements CalendarConnector {
     this.nowFn = nowFn;
   }
 
-  private async request<T>(tokens: OAuthTokens, path: string, init: RequestInit = {}): Promise<{ status: number; data: T }> {
+  private async request<T>(tokens: OAuthTokens, path: string, init: RequestInit = {}) {
     return fetchJson<T>(this.fetchFn, this.apiBase + path, {
       ...init,
       headers: {
@@ -281,10 +301,10 @@ export class GoogleCalendarConnector implements CalendarConnector {
           colorHex: item.backgroundColor ?? null,
         });
       }
-      if (!data.nextPageToken) break;
+      if (!data.nextPageToken) return sources;
       pageToken = data.nextPageToken;
     }
-    return sources;
+    throw new GoogleApiError(502, "La lista de calendarios de Google está incompleta.");
   }
 
   async pullChanges(
@@ -319,7 +339,6 @@ export class GoogleCalendarConnector implements CalendarConnector {
   ): Promise<PullChangesResult> {
     const byExternalId = new Map<string, RemoteEventChange>();
     let pageToken: string | undefined;
-    let nextSyncCursor: string | null = opts.syncToken ?? null;
     const calId = encodeURIComponent(sourceExternalId);
 
     for (let page = 0; page < MAX_PAGES; page++) {
@@ -332,20 +351,100 @@ export class GoogleCalendarConnector implements CalendarConnector {
       }
       if (pageToken) params.set("pageToken", pageToken);
 
-      const { status, data } = await this.request<EventsListResponse>(tokens, `/calendars/${calId}/events?` + params.toString());
+      const { status, data, retryAfter } = await this.request<EventsListResponse>(tokens, `/calendars/${calId}/events?` + params.toString());
       if (status < 200 || status >= 300) {
-        throw googleErrorFromPayload(status, data, "No se pudieron sincronizar los eventos de Google Calendar.");
+        const error = googleErrorFromPayload(status, data, "No se pudieron sincronizar los eventos de Google Calendar.");
+        error.retryAfter = retryAfter;
+        throw error;
       }
       for (const rawEvent of data.items ?? []) {
         const parsed = googleEventToRemoteChange(rawEvent, opts.defaultZone);
         if (parsed) byExternalId.set(parsed.externalId, parsed);
       }
-      if (data.nextSyncToken) nextSyncCursor = data.nextSyncToken;
+      if (!data.nextPageToken && data.nextSyncToken) {
+        return {
+          changes: [...byExternalId.values()],
+          nextSyncCursor: data.nextSyncToken,
+          fullSync: !opts.syncToken,
+          ...(opts.timeMin && opts.timeMax ? { coverage: { start: opts.timeMin, end: opts.timeMax } } : {}),
+        };
+      }
       if (!data.nextPageToken) break;
       pageToken = data.nextPageToken;
     }
 
-    return { changes: [...byExternalId.values()], nextSyncCursor, fullSync: !opts.syncToken };
+    throw new GoogleApiError(502, "La lectura de eventos de Google está incompleta.");
+  }
+
+  private publicationPath(calendarId: string, eventId?: string) {
+    return `/calendars/${encodeURIComponent(calendarId)}/events${eventId ? "/" + encodeURIComponent(eventId) : ""}`;
+  }
+
+  private checkedObservation(event: GoogleCalendarEventPayload, eventId: string, defaultZone: string): GooglePublicationObservation {
+    if (event.id !== eventId) throw new GoogleApiError(502, "La respuesta de Google no identifica el evento esperado.");
+    if (event.status !== "cancelled" && !event.etag?.trim()) {
+      throw new GoogleApiError(502, "Google no devolvió la versión del evento.");
+    }
+    const parsed = googleEventToRemoteChange(event, defaultZone);
+    if (parsed) return publicationObservation(parsed);
+    return {
+      version: { title: event.summary ?? "(Sin título)", schedule: null },
+      marker: event.extendedProperties?.private?.[GOOGLE_PUBLICATION_MARKER],
+      etag: event.etag ?? null,
+    };
+  }
+
+  async publicationAccess(tokens: OAuthTokens, calendarId: string): Promise<AccessRole> {
+    const { status, data, retryAfter } = await this.request<{ id?: string; accessRole?: AccessRole }>(tokens,
+      "/users/me/calendarList/" + encodeURIComponent(calendarId));
+    if (status !== 200 || data.id !== calendarId || !data.accessRole || !VALID_ROLES.has(data.accessRole)) {
+      const error = googleErrorFromPayload(status === 200 ? 403 : status, data, "El calendario de publicación no está accesible.");
+      error.retryAfter = retryAfter;
+      throw error;
+    }
+    return data.accessRole;
+  }
+
+  async getPublication(tokens: OAuthTokens, calendarId: string, eventId: string, zone: string): Promise<GooglePublicationObservation> {
+    const { status, data, retryAfter } = await this.request<GoogleCalendarEventPayload>(tokens, this.publicationPath(calendarId, eventId));
+    if (status === 404 || status === 410) {
+      const access = await this.publicationAccess(tokens, calendarId);
+      if (access === "freeBusyReader") throw new GoogleApiError(403, "Sin acceso a los eventos del calendario.");
+      return { version: null, etag: null };
+    }
+    if (status !== 200) {
+      const error = googleErrorFromPayload(status, data, "No se pudo leer la publicación de Google.");
+      error.retryAfter = retryAfter;
+      throw error;
+    }
+    return this.checkedObservation(data, eventId, zone);
+  }
+
+  async writePublication(
+    tokens: OAuthTokens, calendarId: string, eventId: string, marker: string,
+    operation: "create" | "update" | "delete", desired: GooglePublicationEvent | null, etag: string | null, zone: string,
+  ): Promise<GooglePublicationObservation> {
+    if (operation !== "create" && !etag) throw new GoogleApiError(502, "Google no devolvió la versión necesaria para escribir.");
+    const schedule = desired?.schedule;
+    const body = operation === "delete" ? undefined : JSON.stringify({
+      ...(operation === "create" ? { id: eventId } : {}),
+      summary: desired?.title,
+      start: { dateTime: schedule?.start, timeZone: schedule?.timeZone },
+      end: { dateTime: schedule?.end, timeZone: schedule?.timeZone },
+      extendedProperties: { private: { [GOOGLE_PUBLICATION_MARKER]: marker } },
+    });
+    const { status, data, retryAfter } = await this.request<GoogleCalendarEventPayload>(tokens,
+      this.publicationPath(calendarId, operation === "create" ? undefined : eventId), {
+        method: operation === "create" ? "POST" : operation === "update" ? "PATCH" : "DELETE",
+        headers: etag ? { "if-match": etag } : undefined,
+        body,
+      });
+    if (status < 200 || status >= 300) {
+      const error = googleErrorFromPayload(status, data, "No se pudo enviar la publicación a Google.");
+      error.retryAfter = retryAfter;
+      throw error;
+    }
+    return operation === "delete" ? { version: null, etag: null } : this.checkedObservation(data, eventId, zone);
   }
 
   private async fetchRemoteSnapshot(tokens: OAuthTokens, sourceExternalId: string, externalId: string, defaultZone = "Europe/Madrid") {

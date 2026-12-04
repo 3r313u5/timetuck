@@ -4,6 +4,7 @@ import { DEFAULT_ZONE, addDays, validDay, validZone } from "./calendar-model.ts"
 import type { CalendarItem, Certainty, Kind, RemoteConflictSnapshot, Schedule, SyncStatus } from "./calendar-model.ts";
 import { evaluateCategoryRules } from "./categories.ts";
 import type { CategoryRule, RuleSubject } from "./categories.ts";
+import type { Interval, PublicationView, SourceCoverage } from "./planning-model.ts";
 
 export type ConnectorProvider = "google" | "notion";
 export type SyncMode = "readonly" | "bidirectional";
@@ -44,12 +45,36 @@ export interface RemoteEventChange {
   certainty?: Certainty;
   schedule?: Schedule | null;
   attendees?: RemoteAttendee[];
+  busy?: boolean;
+  publicationMarker?: string;
+  publicationVersion?: GooglePublicationEvent;
+}
+
+// null representa un borrado acreditado. Un evento vivo puede tener un
+// horario que no se pueda aplicar a una reserva (día completo, sin fin).
+export interface GooglePublicationEvent { title: string; schedule: Schedule | null }
+export interface GooglePublicationConflict {
+  id: string;
+  base: GooglePublicationEvent | null;
+  local: GooglePublicationEvent | null;
+  remote: GooglePublicationEvent | null;
+}
+export interface GooglePublicationView extends PublicationView {
+  error: string | null;
+  conflict: GooglePublicationConflict | null;
+}
+export interface PublishGoogleReservation {
+  commandId: string; reservationId: string; revision: number; sourceId: string;
+}
+export interface ResolveGooglePublication {
+  commandId: string; reservationId: string; conflictId: string; choice: "google" | "timetuck";
 }
 
 export interface PullChangesResult {
   changes: RemoteEventChange[];
   nextSyncCursor: string | null;
   fullSync: boolean;
+  coverage?: Interval;
 }
 
 export interface PushWriteResult {
@@ -118,11 +143,18 @@ export interface CalendarSourceView {
   isPrimary: boolean;
   accessRole: string;
   selected: boolean;
+  active?: SourceCoverage["active"];
   syncMode: SyncMode;
   defaultCategoryId: string | null;
   lastSyncedAt: string | null;
   watchExpiry: string | null;
   lastError: string | null;
+  countsForAvailability?: SourceCoverage["countsForAvailability"];
+  timeZone?: SourceCoverage["timeZone"];
+  coverage?: SourceCoverage["coverage"];
+  refreshPending?: SourceCoverage["refreshPending"];
+  pendingPublications?: number;
+  publicationConflicts?: number;
 }
 
 export interface SyncLogView {
@@ -164,7 +196,11 @@ export interface GoogleCalendarEventPayload {
   start?: GoogleEventDate;
   end?: GoogleEventDate;
   attendees?: Array<{ email?: string; displayName?: string; responseStatus?: string }>;
+  transparency?: "opaque" | "transparent";
+  extendedProperties?: { private?: Record<string, string> };
 }
+
+export const GOOGLE_PUBLICATION_MARKER = "timetuckPublication";
 
 export function canWriteToAccessRole(accessRole: string | null | undefined): boolean {
   return accessRole === "owner" || accessRole === "writer";
@@ -181,13 +217,15 @@ export function googleEventToRemoteChange(raw: GoogleCalendarEventPayload, defau
   if (!externalId) return null;
   const externalEtag = typeof raw.etag === "string" && raw.etag.trim() ? raw.etag.trim() : null;
   const externalUpdatedAt = isoTimestamp(raw.updated);
+  const marker = raw.extendedProperties?.private?.[GOOGLE_PUBLICATION_MARKER];
+  const identity = typeof marker === "string" && marker.length <= 128 ? { publicationMarker: marker } : {};
 
   if (raw.status === "cancelled") {
-    return { externalId, externalEtag, externalUpdatedAt, deleted: true };
+    return { externalId, externalEtag, externalUpdatedAt, deleted: true, ...identity };
   }
 
   const fallbackZone = validZone(defaultZone) ? defaultZone : DEFAULT_ZONE;
-  const zone = validZone(raw.start?.timeZone)
+  const zone = raw.start?.date ? fallbackZone : validZone(raw.start?.timeZone)
     ? raw.start!.timeZone!
     : validZone(raw.end?.timeZone)
       ? raw.end!.timeZone!
@@ -205,17 +243,17 @@ export function googleEventToRemoteChange(raw: GoogleCalendarEventPayload, defau
     }
   } else if (raw.start?.dateTime) {
     const startMs = Date.parse(raw.start.dateTime);
-    if (!Number.isFinite(startMs)) return null;
-    const start = new Date(startMs).toISOString();
-    const endMs = raw.end?.dateTime ? Date.parse(raw.end.dateTime) : NaN;
-    if (Number.isFinite(endMs) && endMs > startMs) {
-      schedule = { precision: "range", start, end: new Date(endMs).toISOString(), timeZone: zone, endExclusive: true };
-    } else {
-      schedule = { precision: "instant", start, end: null, timeZone: zone, endExclusive: false };
+    if (Number.isFinite(startMs)) {
+      const start = new Date(startMs).toISOString();
+      const endMs = raw.end?.dateTime ? Date.parse(raw.end.dateTime) : NaN;
+      if (Number.isFinite(endMs) && endMs > startMs) {
+        schedule = { precision: "range", start, end: new Date(endMs).toISOString(), timeZone: zone, endExclusive: true };
+      } else {
+        schedule = { precision: "instant", start, end: null, timeZone: zone, endExclusive: false };
+      }
     }
-  } else {
-    return null;
   }
+  if (!schedule && !identity.publicationMarker) return null;
 
   const rawTitle = typeof raw.summary === "string" ? raw.summary.replace(/\s+/g, " ").trim() : "";
   const title = rawTitle ? rawTitle.slice(0, 180) : "(Sin título)";
@@ -241,6 +279,12 @@ export function googleEventToRemoteChange(raw: GoogleCalendarEventPayload, defau
     certainty,
     schedule,
     attendees,
+    busy: raw.transparency !== "transparent",
+    ...identity,
+    ...(identity.publicationMarker ? { publicationVersion: {
+      title: typeof raw.summary === "string" && raw.summary.trim() ? raw.summary.slice(0, 180) : "(Sin título)",
+      schedule,
+    } } : {}),
   };
 }
 

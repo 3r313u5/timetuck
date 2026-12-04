@@ -18,12 +18,19 @@ test("all-day: el fin exclusivo de Google de un solo día se guarda sin fin", ()
     start: { date: "2026-03-28" }, end: { date: "2026-03-29" } }, "Europe/Madrid");
   assert.deepEqual(change, { externalId: "a1", externalEtag: "\"e1\"", externalUpdatedAt: "2026-03-01T10:00:00.000Z", deleted: false,
     title: "Festivo local", kind: "event", certainty: "confirmed",
-    schedule: { precision: "day", start: "2026-03-28", end: null, timeZone: "Europe/Madrid", endExclusive: false }, attendees: [] });
+    schedule: { precision: "day", start: "2026-03-28", end: null, timeZone: "Europe/Madrid", endExclusive: false }, attendees: [], busy: true });
   // Sin end, o con un end no válido, sigue siendo un único día.
   for (const end of [undefined, { date: "no-es-fecha" }, { date: "2026-03-28" }]) {
     assert.deepEqual(googleEventToRemoteChange({ id: "a2", start: { date: "2026-03-28" }, end })?.schedule,
       { precision: "day", start: "2026-03-28", end: null, timeZone: "Europe/Madrid", endExclusive: false });
   }
+});
+
+test("Google usa transparencia independiente de certeza y zona del calendario para día completo", () => {
+  const event = googleEventToRemoteChange({
+    id: "free", status: "confirmed", transparency: "transparent", start: { date: "2026-10-25", timeZone: "UTC" },
+  }, "Europe/Madrid");
+  assert.deepEqual([event?.busy, event?.certainty, event?.schedule?.timeZone], [false, "confirmed", "Europe/Madrid"]);
 });
 
 test("all-day de varios días: conserva el fin exclusivo y es un elemento válido", () => {
