@@ -14,6 +14,8 @@ import { decryptSecret, hashToken } from "./crypto.ts";
 import { createPgliteExecutor } from "./db.ts";
 import { ensureSchema } from "./migrations.ts";
 import { MemoryCacheStore } from "./redis.ts";
+import { maintainGoogleWatches } from "./sync-service.ts";
+import { startGoogleWatchMaintenance } from "./google-publication-drainer.ts";
 
 /* eslint-disable @typescript-eslint/no-explicit-any */
 const OWNER_SECRET = "codigo-de-activacion-0123456789";
@@ -35,7 +37,7 @@ const fake = {
   log: [] as { method: string; path: string; query: URLSearchParams; headers: IncomingMessage["headers"]; body: string }[],
   seq: 0, tokenCounter: 0, revokeRefresh: false,
   // Fallos transitorios de Google: cuántas renovaciones de token o lecturas de un evento responden 503.
-  failRefresh: 0, failEventGet: 0,
+  failRefresh: 0, failEventGet: 0, failWatch: new Set<string>(), failPull: new Set<string>(),
   // Proyecto de Google Cloud mal preparado: API de Calendar sin activar o secreto de cliente rechazado.
   calendarApiDisabled: false, rejectClient: false,
 };
@@ -100,11 +102,13 @@ function handleFake(method: string, url: URL, headers: IncomingMessage["headers"
   const events = owner.events.get(calendar);
   if (!events) return [404, { error: { message: "Not Found" } }];
   if (eventId === "watch" && method === "POST") {
+    if (fake.failWatch.has(calendar)) return [503, { error: { code: 503, message: "Backend Error" } }];
     const payload = JSON.parse(body);
     fake.watches.set(payload.id, { calendar, token: payload.token, address: payload.address });
     return [200, { id: payload.id, resourceId: "recurso-" + payload.id, expiration: String(Date.now() + 7 * 86_400_000) }];
   }
   if (!eventId && method === "GET") {
+    if (fake.failPull.has(calendar)) return [503, { error: { code: 503, message: "Backend Error" } }];
     const syncToken = url.searchParams.get("syncToken");
     if (syncToken && !fake.syncTokens.has(syncToken)) return [410, { error: { code: 410, message: "Sync token is no longer valid, a full sync is required." } }];
     const since = syncToken ? Number(syncToken.split("-")[1]) : -1;
@@ -916,4 +920,116 @@ test("21. un proyecto de Google mal preparado se explica con su causa, no con un
   assert.deepEqual(await connectors(bea).then(s => [s.connections, s.sources]), [[], []]);
   assert.equal(await status(), "connected");
   assert.equal((await connectors(bea)).connections.length, 1);
+});
+
+test("22. el mantenimiento sustituye el canal de un calendario inactivo sin sesión y el nuevo webhook importa", { timeout: 5000 }, async () => {
+  const local = await signUp("inactivo@example.test", "Inactivo");
+  const calendar = "inactivo@google.example.test";
+  const remote = account("sub-inactivo", calendar, [{ id: calendar, summary: "Inactivo", primary: true, accessRole: "owner" }]);
+  assert.equal(new URL((await connect(local, remote.sub)).response.headers.get("location")!).searchParams.get("status"), "connected");
+  const source = await sourceNamed(local, "Inactivo");
+  const [before] = await ctx.db.query<{ watch_channel_id: string }>(
+    "SELECT watch_channel_id FROM calendar_sources WHERE id=$1", [source.id]);
+  const path = "/calendar/v3/calendars/" + encodeURIComponent(calendar) + "/events";
+  const attempts = (mark: number) => requestsSince(mark).filter(entry => entry.path === path + "/watch");
+  const mark = fake.log.length;
+
+  const scheduled = Promise.withResolvers<{ run: () => Promise<void>; delay: number }>();
+  startGoogleWatchMaintenance(async () => ctx, (run, delay) => scheduled.resolve({ run, delay }));
+  const idleTick = await scheduled.promise;
+  assert.equal(idleTick.delay, 60_000);
+  assert.equal(attempts(mark).length, 0, "el proceso arranca sin sustituir un canal vigente");
+
+  const now = ctx.now().getTime();
+  await ctx.db.query("UPDATE calendar_sources SET watch_expiry=$2,last_synced_at=$3 WHERE id=$1", [
+    source.id, new Date(now + 3_600_000).toISOString(), new Date(now - 6 * 86_400_000).toISOString(),
+  ]);
+  await Promise.all([idleTick.run(), maintainGoogleWatches(ctx)]);
+  const [after] = await ctx.db.query<{ watch_channel_id: string; watch_expiry: Date | string }>(
+    "SELECT watch_channel_id,watch_expiry FROM calendar_sources WHERE id=$1", [source.id]);
+  assert.notEqual(after.watch_channel_id, before.watch_channel_id);
+  assert.ok(new Date(after.watch_expiry).getTime() > now + 86_400_000);
+  assert.equal(attempts(mark).length, 1, "dos pasadas concurrentes comparten el bloqueo de la fuente");
+  assert.ok(fake.stopped.includes(before.watch_channel_id), "se retira el canal anterior tras instalar el nuevo");
+  const requestOrder = requestsSince(mark);
+  const registeredAt = requestOrder.findIndex(entry => entry.path === path + "/watch");
+  const pulledAt = requestOrder.findIndex(entry => entry.path === path && entry.method === "GET");
+  assert.ok(registeredAt >= 0 && pulledAt > registeredAt, "el nuevo canal se registra antes de recuperar cambios");
+  assert.equal(requestOrder[pulledAt].query.has("syncToken"), true);
+
+  const notify = (channelId: string) => call(api.googleWebhook, { method: "POST", external: true, headers: {
+    "x-goog-channel-id": channelId, "x-goog-channel-token": fake.watches.get(channelId)!.token, "x-goog-resource-state": "exists",
+  } });
+  putEvent(remote, calendar, "ev-tras-renovar", allDay("Recibido tras renovar", 2));
+  assert.deepEqual((await notify(before.watch_channel_id)).body, { ok: true, ignored: true });
+  assert.deepEqual((await notify(after.watch_channel_id)).body, { ok: true, synced: true });
+  assert.ok((await agenda(local)).some(item => item.title === "Recibido tras renovar"));
+});
+
+test("23. un fallo al renovar conserva el canal, reintenta después y recupera cambios tras vencer", async () => {
+  const local = await signUp("recuperar@example.test", "Recuperar");
+  const calendar = "recuperar@google.example.test";
+  const remote = account("sub-recuperar", calendar, [{ id: calendar, summary: "Recuperar", primary: true, accessRole: "owner" }]);
+  await connect(local, remote.sub);
+  const source = await sourceNamed(local, "Recuperar");
+  const [before] = await ctx.db.query<{ watch_channel_id: string }>(
+    "SELECT watch_channel_id FROM calendar_sources WHERE id=$1", [source.id]);
+  const path = "/calendar/v3/calendars/" + encodeURIComponent(calendar) + "/events/watch";
+  const attempts = (mark: number) => requestsSince(mark).filter(entry => entry.path === path);
+  await ctx.db.query("UPDATE calendar_sources SET watch_expiry=$2 WHERE id=$1", [
+    source.id, new Date(ctx.now().getTime() + 60_000).toISOString(),
+  ]);
+  fake.failWatch.add(calendar);
+  const mark = fake.log.length;
+  await maintainGoogleWatches(ctx);
+  assert.equal(attempts(mark).length, 1);
+  assert.deepEqual(await ctx.db.query("SELECT watch_channel_id FROM calendar_sources WHERE id=$1", [source.id]), [before]);
+  assert.ok(!fake.stopped.includes(before.watch_channel_id));
+  await maintainGoogleWatches(ctx);
+  assert.equal(attempts(mark).length, 1, "respeta la pausa de reintento");
+  fake.failWatch.delete(calendar);
+
+  await ctx.db.query("UPDATE calendar_sources SET watch_expiry=$2 WHERE id=$1", [
+    source.id, new Date(ctx.now().getTime() - 60_000).toISOString(),
+  ]);
+  await ctx.db.query("UPDATE sync_logs SET created_at=$2 WHERE source_id=$1 AND direction='watch' AND status='error'", [
+    source.id, new Date(ctx.now().getTime() - 16 * 60_000).toISOString(),
+  ]);
+  putEvent(remote, calendar, "ev-sin-canal", allDay("Creado durante la caducidad", 2));
+  await maintainGoogleWatches(ctx);
+  assert.equal(attempts(mark).length, 2);
+  assert.ok((await agenda(local)).some(item => item.title === "Creado durante la caducidad"));
+  assert.ok(fake.stopped.includes(before.watch_channel_id));
+
+  await call(api.sourceUpdate, { cookie: local.cookie, method: "PATCH", params: { id: source.id }, body: { selected: false } });
+  await maintainGoogleWatches(ctx);
+  assert.equal(attempts(mark).length, 2, "un calendario desactivado se excluye del mantenimiento");
+});
+
+test("24. reintenta una lectura fallida después de instalar el canal sin sustituirlo de nuevo", async () => {
+  const local = await signUp("lectura-tras-watch@example.test", "Lectura tras watch");
+  const calendar = "lectura-tras-watch@google.example.test";
+  const remote = account("sub-lectura-tras-watch", calendar, [{ id: calendar, summary: "Lectura tras watch", primary: true, accessRole: "owner" }]);
+  await connect(local, remote.sub);
+  const source = await sourceNamed(local, "Lectura tras watch");
+  const path = "/calendar/v3/calendars/" + encodeURIComponent(calendar) + "/events";
+  const mark = fake.log.length;
+  const now = ctx.now().getTime();
+  await ctx.db.query("UPDATE calendar_sources SET watch_expiry=$2 WHERE id=$1", [source.id, new Date(now - 60_000).toISOString()]);
+  putEvent(remote, calendar, "ev-lectura-pendiente", allDay("Pendiente tras renovar", 2));
+  fake.failPull.add(calendar);
+  await maintainGoogleWatches(ctx);
+  fake.failPull.delete(calendar);
+  assert.ok((await sourceNamed(local, "Lectura tras watch")).lastError);
+  assert.ok(!(await agenda(local)).some(item => item.title === "Pendiente tras renovar"));
+  await maintainGoogleWatches(ctx);
+  assert.equal(requestsSince(mark).filter(entry => entry.path === path && entry.method === "GET").length, 1);
+
+  const retryReady = new Date(now - 16 * 60_000).toISOString();
+  await ctx.db.query("UPDATE calendar_sources SET updated_at=$2 WHERE id=$1", [source.id, retryReady]);
+  await ctx.db.query("UPDATE sync_logs SET created_at=$2 WHERE source_id=$1 AND direction='watch' AND status='error'", [source.id, retryReady]);
+  await maintainGoogleWatches(ctx);
+  assert.equal(requestsSince(mark).filter(entry => entry.path === path + "/watch").length, 1);
+  assert.equal((await sourceNamed(local, "Lectura tras watch")).lastError, null);
+  assert.ok((await agenda(local)).some(item => item.title === "Pendiente tras renovar"));
 });

@@ -56,6 +56,9 @@ const OAUTH_CACHE_PREFIX = "timetuck:oauth:google:";
 const OAUTH_TTL_SECONDS = 600;
 const SYNC_LOCK_SECONDS = 60;
 const TOKEN_REFRESH_BUFFER_MS = 120_000;
+const WATCH_RENEWAL_MARGIN_MS = 86_400_000;
+const WATCH_RETRY_MS = 15 * 60_000;
+const WATCH_BATCH_SIZE = 12;
 
 const CONNECTION_COLUMNS = `id, user_id, provider, external_account_id, account_email, encrypted_tokens, scopes, status, last_error, created_at, updated_at`;
 const SOURCE_COLUMNS = `id, user_id, connection_id, external_id, name, is_primary, access_role, selected, sync_mode,
@@ -361,29 +364,53 @@ function isPublicHttpsUrl(url: string): boolean {
   }
 }
 
+type SyncUser = Pick<AppUser, "id" | "role" | "defaultZone">;
+
+function watchIsDue(source: SourceRecord, now: Date) {
+  return !source.watchChannelId || !source.watchResourceId || !source.watchTokenHash || !source.watchExpiry
+    || Date.parse(source.watchExpiry) <= now.getTime() + WATCH_RENEWAL_MARGIN_MS;
+}
+
+async function stopWatchChannel(client: GoogleCalendarConnector, tokens: OAuthTokens, channelId: string, resourceId: string) {
+  try {
+    await client.stopWatch(tokens, channelId, resourceId);
+  } catch { /* Si no se puede retirar ahora, Google dejará caducar el canal. */ }
+}
+
 async function maybeStartWatch(
   ctx: AppContext,
-  user: AppUser,
+  user: SyncUser,
   source: SourceRecord,
   tokens: OAuthTokens,
   request: Request,
 ) {
   const { config, client } = connectorFor(ctx, request);
-  if (!source.selected) return;
-  if (!isPublicHttpsUrl(config.webhookUrl)) return;
-  if (!(await isWatchFlagEnabled(ctx, user.role))) return;
-  if (source.watchChannelId && source.watchExpiry && Date.parse(source.watchExpiry) > ctx.now().getTime() + 86_400_000) return;
+  if (!source.selected || source.accessRole === "freeBusyReader" ||
+    !isPublicHttpsUrl(config.webhookUrl) || !watchIsDue(source, ctx.now()) ||
+    !(await isWatchFlagEnabled(ctx, user.role))) return;
 
   const channelId = randomUUID();
   const tokenSecret = newSessionToken();
   try {
     const reg = await client.registerWatch(tokens, source.externalId, channelId, config.webhookUrl, tokenSecret);
-    await ctx.db.query(
-      `UPDATE calendar_sources SET watch_channel_id = $2, watch_resource_id = $3, watch_token_hash = $4, watch_expiry = $5, updated_at = $6 WHERE id = $1`,
-      [source.id, reg.channelId, reg.resourceId, hashToken(tokenSecret), reg.expiresAt, ctx.now().toISOString()],
-    );
+    const updated = await withAccountTransaction(ctx, user.id, tx => tx.query(
+      `UPDATE calendar_sources s
+       SET watch_channel_id=$3, watch_resource_id=$4, watch_token_hash=$5, watch_expiry=$6, updated_at=$7
+       FROM calendar_connections c, users u, feature_flags f
+       WHERE s.id=$1 AND s.user_id=$2 AND s.watch_channel_id IS NOT DISTINCT FROM $8 AND s.selected
+         AND s.access_role <> 'freeBusyReader' AND c.id=s.connection_id AND c.user_id=s.user_id
+         AND c.status <> 'revoked' AND c.provider='google' AND u.id=s.user_id AND u.is_active
+         AND f.key='google_watch_webhooks' AND (f.enabled_global OR (u.role='developer' AND f.enabled_for_developers))
+       RETURNING s.id`,
+      [source.id, user.id, reg.channelId, reg.resourceId, hashToken(tokenSecret), reg.expiresAt,
+        ctx.now().toISOString(), source.watchChannelId],
+    ));
+    if (updated.length === 0) {
+      await stopWatchChannel(client, tokens, reg.channelId, reg.resourceId);
+      return;
+    }
   } catch (error) {
-    // Watch es una optimización: si Google no acepta la URL o cuota, queda el refresco bajo demanda.
+    // Si la base no puede confirmar la escritura, el canal recién registrado podría ser el vigente.
     await recordSyncLog(ctx.db, {
       userId: user.id,
       sourceId: source.id,
@@ -394,24 +421,62 @@ async function maybeStartWatch(
       errorSummary: sanitizeSyncError(error),
       now: ctx.now(),
     });
+    return;
+  }
+
+  // Instalar primero el sustituto mantiene válido el canal actual si el registro falla.
+  if (source.watchChannelId && source.watchResourceId) {
+    await stopWatchChannel(client, tokens, source.watchChannelId, source.watchResourceId);
   }
 }
 
 async function bestEffortStopWatch(ctx: AppContext, source: SourceRecord, tokens: OAuthTokens, request: Request) {
   if (!source.watchChannelId || !source.watchResourceId) return;
   const { client } = connectorFor(ctx, request);
-  try {
-    await client.stopWatch(tokens, source.watchChannelId, source.watchResourceId);
-  } catch { /* El canal caducará automáticamente en Google. */ }
-  await clearWatch(ctx, source.id);
+  await stopWatchChannel(client, tokens, source.watchChannelId, source.watchResourceId);
+  await clearWatch(ctx, source);
 }
 
-async function clearWatch(ctx: AppContext, sourceId: string) {
+async function clearWatch(ctx: AppContext, source: SourceRecord) {
   await ctx.db.query(
-    `UPDATE calendar_sources SET watch_channel_id = NULL, watch_resource_id = NULL, watch_token_hash = NULL, watch_expiry = NULL, updated_at = $2
-     WHERE id = $1 AND watch_channel_id IS NOT NULL`,
-    [sourceId, ctx.now().toISOString()],
+    `UPDATE calendar_sources SET watch_channel_id=NULL, watch_resource_id=NULL, watch_token_hash=NULL, watch_expiry=NULL, updated_at=$2
+     WHERE id=$1 AND user_id=$3 AND watch_channel_id=$4`,
+    [source.id, ctx.now().toISOString(), source.userId, source.watchChannelId],
   );
+}
+
+export async function maintainGoogleWatches(ctx: AppContext) {
+  if (!ctx.google?.publicUrl) return;
+  const request = new Request("http://localhost");
+  const config = resolveGoogleConfig(ctx, request);
+  if (!config.configured || !isPublicHttpsUrl(config.webhookUrl)) return;
+
+  const now = ctx.now().getTime();
+  const retryBefore = new Date(now - WATCH_RETRY_MS).toISOString();
+  const renewalLimit = new Date(now + WATCH_RENEWAL_MARGIN_MS).toISOString();
+  const rows = await ctx.db.query<Row>(
+    `SELECT s.*, u.role, u.default_zone
+     FROM calendar_sources s
+     JOIN calendar_connections c ON c.id=s.connection_id AND c.user_id=s.user_id
+     JOIN users u ON u.id=s.user_id
+     JOIN feature_flags f ON f.key='google_watch_webhooks'
+     WHERE s.selected AND s.access_role <> 'freeBusyReader' AND c.provider='google' AND c.status <> 'revoked'
+       AND u.is_active AND (f.enabled_global OR (u.role='developer' AND f.enabled_for_developers))
+       AND (s.watch_channel_id IS NULL OR s.watch_resource_id IS NULL OR s.watch_token_hash IS NULL OR s.watch_expiry IS NULL
+          OR s.watch_expiry <= $1 OR (s.watch_channel_id IS NOT NULL AND s.last_error IS NOT NULL))
+       AND (s.last_error IS NULL OR s.updated_at <= $2)
+       AND NOT EXISTS (SELECT 1 FROM sync_logs l WHERE l.user_id=s.user_id AND l.source_id=s.id
+          AND l.direction='watch' AND l.status='error' AND l.created_at > $2)
+     ORDER BY s.watch_expiry NULLS FIRST, s.id LIMIT $3`,
+    [renewalLimit, retryBefore, WATCH_BATCH_SIZE],
+  );
+  for (const row of rows) {
+    const source = mapSource(row, "google");
+    const user = { id: source.userId, role: row.role as AppUser["role"], defaultZone: String(row.default_zone) };
+    try {
+      await syncSourceRecord(ctx, user, source, request, "watch", { skipIfLocked: true });
+    } catch { /* La fuente conserva el error y puede reintentarse en una pasada posterior. */ }
+  }
 }
 
 // ---------- Flujo OAuth Google ----------
@@ -656,7 +721,7 @@ export async function updateSourceSettings(ctx: AppContext, user: AppUser, sourc
     }
     // Si no se pudo avisar a Google (token sin refrescar, red), el canal se olvida igualmente aquí:
     // sus avisos dejan de autenticarse y caduca solo en Google.
-    await clearWatch(ctx, updated.id);
+    await clearWatch(ctx, updated);
   }
 
   const fresh = await ctx.db.query<Row>(`SELECT ${SOURCE_COLUMNS} FROM calendar_sources WHERE id = $1 AND user_id = $2`, [sourceId, user.id]);
@@ -723,7 +788,7 @@ const detachedGoogleOrigin = (accountId: string, calendarId: string) => JSON.str
 
 async function syncSourceRecord(
   ctx: AppContext,
-  user: AppUser,
+  user: SyncUser,
   source: SourceRecord,
   request: Request,
   direction: SyncDirection,
@@ -741,10 +806,15 @@ async function syncSourceRecord(
     const [current] = await ctx.db.query<Row>(`SELECT ${SOURCE_COLUMNS} FROM calendar_sources WHERE user_id=$1 AND id=$2`,
       [user.id, source.id]);
     if (!current) throw new HttpError(404, "El calendario ya no existe.", "not_found");
+    const incomingChannel = source.watchChannelId;
     source = mapSource(current, source.provider);
-    if (direction === "webhook" && !source.selected) return null;
+    if (direction === "webhook" && (!source.selected || incomingChannel !== source.watchChannelId)) return null;
+    if (direction === "watch" && (!source.selected || source.accessRole === "freeBusyReader"
+      || (!watchIsDue(source, ctx.now()) && !source.lastError))) return null;
     const connection = await sourceConnection(ctx, source);
     const session = await googleSession(ctx, connection, request);
+    // Registrar antes de leer cierra el hueco al recuperar un canal que ya había caducado.
+    if (direction === "watch") await maybeStartWatch(ctx, user, source, session.tokens(), request);
 
     const linkSql = `SELECT * FROM publication_links WHERE user_id=$1 AND provider='google' AND external_account_id=$2 AND calendar_id=$3`;
     const linkParams = [user.id, connection.externalAccountId, source.externalId];
@@ -981,7 +1051,7 @@ async function syncSourceRecord(
       return { created, updated, deleted, conflicts };
     });
 
-    await maybeStartWatch(ctx, user, { ...source, syncCursor: pull.nextSyncCursor }, session.tokens(), request);
+    if (direction !== "watch") await maybeStartWatch(ctx, user, source, session.tokens(), request);
 
     const logStatus: SyncLogStatus = stats.conflicts > 0 ? "conflict" : "ok";
     const logId = randomUUID();

@@ -1,5 +1,5 @@
-import { getAppContext } from "./context.ts";
-import { drainGooglePublications } from "./sync-service.ts";
+import { getAppContext, type AppContext } from "./context.ts";
+import { drainGooglePublications, maintainGoogleWatches } from "./sync-service.ts";
 import { nextPublicationDelay } from "./google-publication-queue.ts";
 
 type DrainRuntime = typeof globalThis & { __timetuckGoogleDrain?: true };
@@ -21,6 +21,26 @@ export function startGooglePublicationDrainer() {
       console.warn("[timetuck] No se pudo drenar la cola de publicaciones de Google.");
     }
     setTimeout(() => { void tick(); }, delay).unref();
+  }
+  void tick();
+  startGoogleWatchMaintenance();
+}
+
+export function startGoogleWatchMaintenance(
+  loadContext: () => Promise<AppContext | null> = getAppContext,
+  schedule: (run: () => Promise<void>, delay: number) => void = (run, delay) => {
+    setTimeout(() => { void run(); }, delay).unref();
+  },
+) {
+  async function tick() {
+    try {
+      const ctx = await loadContext();
+      if (!ctx?.google?.publicUrl) return;
+      await maintainGoogleWatches(ctx);
+    } catch {
+      console.warn("[timetuck] No se pudo comprobar el vencimiento de los webhooks de Google.");
+    }
+    schedule(tick, 60_000);
   }
   void tick();
 }
