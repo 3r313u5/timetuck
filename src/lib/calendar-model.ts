@@ -28,6 +28,10 @@ export interface CalendarItem {
   certainty: Certainty;
   schedule?: Schedule | null;
   deadline?: string | null;
+  deadlineZone?: string | null;
+  estimateMinutes?: number | null;
+  revision?: number;
+  busy?: boolean;
   categoryId?: string | null;
   categoryLocked?: boolean;
   sourceProvider?: SourceProvider;
