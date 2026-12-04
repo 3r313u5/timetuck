@@ -359,3 +359,100 @@ dialog .leave-box p {font-size:12px;}
 .copy-line code {flex:1 1 200px;min-width:0;border:1px solid var(--line);border-radius:6px;background:var(--field);padding:6px 8px;}
 .copy-line button {padding:5px 10px;font-size:12px;}
 @media(max-width:560px){.source-fields{grid-template-columns:1fr;}}
+/* Vista semanal: lienzo elástico de lunes a domingo */
+.week-canvas {display:grid;gap:10px;min-width:0;max-width:100%;}
+.week-canvas-bar {display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:6px 14px;padding:0 2px;font:11px/1.4 var(--code);color:var(--muted);}
+.week-legend {display:flex;align-items:center;flex-wrap:wrap;gap:10px;}
+.week-legend span {display:inline-flex;align-items:center;gap:5px;}
+.week-hint {font-size:11px;color:var(--dim);margin:0;}
+.week-viewport {min-width:0;max-width:100%;overflow-x:auto;overflow-y:hidden;overscroll-behavior-x:contain;padding:2px 0 8px;scrollbar-width:thin;scrollbar-color:var(--line) transparent;}
+.week-track {display:flex;align-items:stretch;gap:7px;min-height:360px;width:100%;}
+.week-track.dual {gap:6px;}
+.week-day {min-width:0;border:1px solid var(--line);border-radius:11px;background:var(--surface);display:flex;flex-direction:column;transition:flex-grow .22s ease,flex-basis .22s ease,border-color .18s ease,background-color .18s ease;}
+.week-day.compact {flex:0 0 54px;background:color-mix(in srgb,var(--surface) 72%,var(--bg));}
+.week-track.dual .week-day.compact {flex:0 0 42px;}
+.week-day.compact.has-activity {background:var(--surface);}
+.week-day.compact:hover {border-color:var(--lime-border);background:var(--raised);}
+.week-day.expanded {flex:1 1 320px;min-width:300px;background:var(--surface);overflow:hidden;}
+.week-track.dual .week-day.expanded {flex:1 1 0;min-width:258px;}
+.week-day.expanded.is-today {border-color:var(--lime-border);box-shadow:inset 0 0 0 1px color-mix(in srgb,var(--lime-border) 45%,transparent);}
+.week-day.expanded.is-secondary {border-color:color-mix(in srgb,var(--violet) 55%,var(--line));}
+.week-day-compact-btn {width:100%;height:100%;min-height:356px;padding:12px 5px 14px;display:flex;flex-direction:column;align-items:center;gap:4px;border-radius:10px;text-align:center;color:var(--muted);}
+.week-day-compact-btn:focus-visible {outline-offset:-3px;}
+.week-day-compact-btn:hover {color:var(--text);}
+.week-day-weekday {font:600 10px/1.2 var(--code);text-transform:uppercase;letter-spacing:.9px;color:var(--dim);}
+.week-day-num {font:600 18px/1.15 var(--font);letter-spacing:-.04em;color:var(--text);}
+.week-day-month {font:500 11px/1.2 var(--code);color:var(--muted);text-transform:lowercase;}
+.week-day-month-mini {font:500 9px/1.1 var(--code);color:var(--dim);text-transform:uppercase;letter-spacing:.4px;}
+.week-marks {margin-top:12px;width:100%;display:flex;flex-direction:column;align-items:center;gap:5px;padding-inline:4px;}
+.week-mark {display:block;flex:none;}
+.week-mark.timed {width:18px;height:4px;border-radius:999px;background:var(--violet);}
+.week-mark.block {width:22px;height:5px;border-radius:3px;background:var(--peach);}
+.week-mark.task {width:7px;height:7px;border-radius:2px;background:var(--mint);}
+.week-mark.task.done {background:transparent;border:1.5px solid var(--mint);opacity:.65;}
+.week-mark.forecast {opacity:.68;}
+.week-mark.conflict {box-shadow:0 0 0 1.5px var(--peach);}
+.week-legend .week-mark.timed {width:12px;height:4px;}
+.week-legend .week-mark.block {width:12px;height:5px;}
+.week-legend .week-mark.task {width:7px;height:7px;}
+.week-mark-more {font:600 9px/1.2 var(--code);color:var(--muted);padding:1px 4px;border-radius:4px;background:var(--raised);border:1px solid var(--line);}
+.week-mark-empty {width:10px;height:2px;border-radius:2px;background:var(--line);margin-top:6px;}
+.week-day-head {display:flex;align-items:center;justify-content:space-between;gap:8px;padding:10px 12px;border-bottom:1px solid var(--line);background:color-mix(in srgb,var(--raised) 55%,var(--surface));}
+.week-day.expanded.is-today .week-day-head {background:color-mix(in srgb,var(--lime-wash) 75%,var(--surface));border-bottom-color:color-mix(in srgb,var(--lime-border) 50%,var(--line));}
+.week-day-date-btn {display:inline-flex;align-items:baseline;gap:6px;padding:3px 6px;margin:-3px -6px;border-radius:7px;min-width:0;text-align:left;}
+.week-day-date-btn:focus-visible {outline-offset:1px;}
+.week-day-date-btn:not(.is-pinned):hover {background:var(--raised);}
+.week-day-date-btn.is-pinned {cursor:default;}
+.week-day-date-btn.is-pinned:hover {color:inherit;}
+.week-day-close {display:inline-grid;place-items:center;width:18px;height:18px;margin-left:2px;border-radius:5px;color:var(--muted);align-self:center;}
+.week-day-close svg {width:13px;height:13px;}
+.week-day-date-btn:hover .week-day-close {background:var(--surface);color:var(--text);}
+.week-day-actions {display:flex;align-items:center;gap:6px;flex:none;}
+.week-today-pill {font:600 10px/1.3 var(--code);text-transform:uppercase;letter-spacing:.7px;padding:2px 7px;border-radius:999px;background:var(--lime-wash);color:var(--lime);border:1px solid var(--lime-border);}
+.week-open-day {display:inline-flex;align-items:center;gap:3px;padding:3px 7px;border:1px solid var(--line);border-radius:6px;background:var(--surface);color:var(--muted);font:500 11px/1.3 var(--code);}
+.week-open-day svg {width:12px;height:12px;}
+.week-open-day:hover {border-color:var(--lime-border);background:var(--raised);color:var(--lime);}
+.week-day-body {flex:1;min-height:0;max-height:min(540px,64dvh);overflow-y:auto;padding:11px;scrollbar-width:thin;scrollbar-color:var(--line) transparent;}
+.week-day-empty {padding:16px 12px;border:1px dashed var(--line);border-radius:9px;color:var(--muted);font-size:13px;display:grid;gap:6px;justify-items:start;}
+.week-day-items .item-core {min-height:62px;padding:10px 10px 10px 14px;gap:10px;}
+.week-day-items .time-col {min-width:48px;max-width:76px;padding-right:8px;}
+.week-day-items .time-col strong {font-size:12px;}
+.week-day-items .item-icon {width:28px;height:28px;border-radius:7px;}
+.week-day-items .item-icon svg {width:15px;height:15px;}
+.week-day-items .item-title {font-size:14px;line-height:1.32;}
+.week-track.dual .week-day-body {padding:9px;}
+.week-track.dual .week-day-items .item-core {padding:9px 7px 9px 11px;gap:7px;min-height:58px;}
+.week-track.dual .week-day-items .time-col {min-width:42px;max-width:62px;padding-right:6px;}
+.week-track.dual .week-day-items .time-col strong {font-size:11px;}
+.week-track.dual .week-day-items .time-col small {font-size:9.5px;}
+.week-track.dual .week-day-items .item-icon {width:24px;height:24px;border-radius:6px;}
+.week-track.dual .week-day-items .item-icon svg {width:13px;height:13px;}
+.week-track.dual .week-day-items .task-check {width:20px;height:20px;}
+.week-track.dual .week-day-items .item-title {font-size:13px;}
+.week-track.dual .week-day-items .item-meta {font-size:10px;gap:4px;}
+.week-track.dual .week-day-items .row-tools {flex-direction:column;gap:2px;}
+.week-track.dual .week-day-items .row-tools button {height:23px;min-width:24px;}
+@media(max-width:1000px){
+  .week-day.expanded,.week-track.dual .week-day.expanded {min-width:280px;}
+  .week-day.compact,.week-track.dual .week-day.compact {flex:0 0 50px;}
+}
+@media(max-width:760px){
+  .week-viewport {scroll-snap-type:x proximity;}
+  .week-day {scroll-snap-align:start;}
+  .week-day.expanded,.week-track.dual .week-day.expanded {min-width:min(320px,calc(100vw - 88px));}
+  .week-day.compact,.week-track.dual .week-day.compact {flex:0 0 48px;}
+}
+@media(max-width:560px){
+  .week-canvas-bar {font-size:10px;}
+  .week-track {min-height:320px;gap:6px;}
+  .week-day-compact-btn {min-height:316px;padding:10px 4px 12px;}
+  .week-day.expanded,.week-track.dual .week-day.expanded {min-width:min(300px,calc(100vw - 64px));}
+  .week-day.compact,.week-track.dual .week-day.compact {flex:0 0 46px;}
+  .week-day-head {padding:9px 10px;}
+  .week-day-body {padding:9px;max-height:58dvh;}
+  .week-open-day span {display:none;}
+}
+@media(prefers-reduced-motion:reduce){
+  .week-day {transition:none!important;}
+  .week-viewport {scroll-behavior:auto!important;}
+}
