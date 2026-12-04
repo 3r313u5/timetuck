@@ -1,8 +1,9 @@
 // Esquema SQL versionado. ensureSchema es idempotente y seguro con varias réplicas arrancando a la vez.
 import type { SqlExecutor } from "./db.ts";
+import { defaultPlanningPreferences } from "../planning-model.ts";
 
 interface Migration { id: string; statements: string[] }
-const MIGRATIONS: Migration[] = [{
+export const MIGRATIONS: readonly Migration[] = [{
   id: "001_phase1_foundation",
   statements: [
     `CREATE TABLE users (
@@ -162,6 +163,97 @@ const MIGRATIONS: Migration[] = [{
     )`,
     `CREATE INDEX sync_logs_user_idx ON sync_logs (user_id, created_at DESC)`,
     `CREATE INDEX sync_logs_created_idx ON sync_logs (created_at DESC)`,
+  ],
+}, {
+  id: "003_planning_tracking",
+  statements: [
+    `ALTER TABLE agenda_items
+       ADD UNIQUE (user_id,id,kind),
+       ADD COLUMN revision INTEGER NOT NULL DEFAULT 1 CHECK (revision > 0),
+       ADD COLUMN estimate_minutes INTEGER CHECK (estimate_minutes > 0 AND kind = 'task'),
+       ADD COLUMN deadline_zone TEXT,
+       ADD COLUMN busy BOOLEAN NOT NULL DEFAULT TRUE`,
+    `ALTER TABLE calendar_sources ADD UNIQUE (user_id,id),
+       ADD COLUMN counts_for_availability BOOLEAN NOT NULL DEFAULT TRUE,
+       ADD COLUMN time_zone TEXT, ADD COLUMN coverage_start TIMESTAMPTZ, ADD COLUMN coverage_end TIMESTAMPTZ,
+       ADD COLUMN refresh_pending BOOLEAN NOT NULL DEFAULT FALSE`,
+    `UPDATE calendar_sources s SET refresh_pending = TRUE WHERE EXISTS
+       (SELECT 1 FROM agenda_items a WHERE a.user_id=s.user_id AND a.source_id=s.id AND a.source_provider='google')`,
+    `ALTER TABLE life_categories ADD UNIQUE (user_id,id)`,
+    `CREATE TABLE planning_preferences (
+       user_id TEXT PRIMARY KEY REFERENCES users ON DELETE CASCADE,
+       time_zone TEXT NOT NULL, windows JSONB NOT NULL DEFAULT '${JSON.stringify(defaultPlanningPreferences("UTC").windows)}'
+       CHECK (jsonb_typeof(windows)='array')
+     )`,
+    `INSERT INTO planning_preferences (user_id,time_zone)
+       SELECT u.id,COALESCE(z.name,'Europe/Madrid') FROM users u LEFT JOIN pg_timezone_names z ON u.default_zone=z.name`,
+    `UPDATE agenda_items a SET deadline_zone=p.time_zone FROM planning_preferences p
+       WHERE p.user_id=a.user_id AND a.deadline IS NOT NULL`,
+    `CREATE FUNCTION init_planning_preferences() RETURNS TRIGGER LANGUAGE plpgsql AS $$
+       BEGIN INSERT INTO planning_preferences(user_id,time_zone) VALUES (NEW.id,NEW.default_zone); RETURN NEW; END $$`,
+    `CREATE TRIGGER init_planning_preferences AFTER INSERT ON users
+       FOR EACH ROW EXECUTE FUNCTION init_planning_preferences()`,
+    `CREATE TABLE reservations (
+       user_id TEXT NOT NULL REFERENCES users ON DELETE CASCADE, id TEXT NOT NULL, PRIMARY KEY(user_id,id),
+       task_id TEXT, task_kind TEXT NOT NULL DEFAULT 'task' CHECK (task_kind='task'),
+       FOREIGN KEY(user_id,task_id,task_kind) REFERENCES agenda_items(user_id,id,kind) ON DELETE SET NULL (task_id),
+       title TEXT NOT NULL CHECK (btrim(title)<>''), category_id TEXT,
+       FOREIGN KEY(user_id,category_id) REFERENCES life_categories(user_id,id) ON DELETE SET NULL (category_id),
+       starts_at TIMESTAMPTZ NOT NULL, ends_at TIMESTAMPTZ NOT NULL CHECK (ends_at>starts_at),
+       time_zone TEXT NOT NULL, fixed BOOLEAN NOT NULL DEFAULT FALSE,
+       revision INTEGER NOT NULL DEFAULT 1 CHECK (revision>0), deleted_at TIMESTAMPTZ
+     )`,
+    `CREATE INDEX reservations_live_idx ON reservations(user_id,starts_at) WHERE deleted_at IS NULL`,
+    `CREATE TABLE publication_links (
+       user_id TEXT NOT NULL, id TEXT NOT NULL, PRIMARY KEY(user_id,id), reservation_id TEXT NOT NULL,
+       FOREIGN KEY(user_id,reservation_id) REFERENCES reservations ON DELETE CASCADE, source_id TEXT,
+       FOREIGN KEY(user_id,source_id) REFERENCES calendar_sources(user_id,id) ON DELETE SET NULL (source_id),
+       provider TEXT NOT NULL DEFAULT 'google', external_account_id TEXT NOT NULL,
+       calendar_id TEXT NOT NULL, event_id TEXT NOT NULL, generation INTEGER NOT NULL DEFAULT 1 CHECK (generation>0),
+       marker TEXT NOT NULL, active BOOLEAN NOT NULL DEFAULT TRUE, etag TEXT, common_body JSONB,
+       UNIQUE(user_id,provider,external_account_id,calendar_id,event_id)
+     )`,
+    `CREATE UNIQUE INDEX publication_active_idx ON publication_links(user_id,reservation_id) WHERE active`,
+    `CREATE TABLE publication_intents (
+       user_id TEXT NOT NULL, link_id TEXT NOT NULL, generation INTEGER NOT NULL CHECK (generation>0),
+       revision INTEGER NOT NULL CHECK (revision>0), PRIMARY KEY(user_id,link_id,generation,revision),
+       FOREIGN KEY(user_id,link_id) REFERENCES publication_links ON DELETE CASCADE,
+       operation TEXT NOT NULL CHECK (operation IN ('create','update','delete')),
+       desired_body JSONB, base_body JSONB, base_etag TEXT, state TEXT NOT NULL DEFAULT 'pending'
+         CHECK (state IN ('pending','claimed','synced','conflict','error','superseded')),
+       attempts INTEGER NOT NULL DEFAULT 0 CHECK (attempts>=0), next_attempt_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+       lease_owner TEXT, lease_until TIMESTAMPTZ, conflict_local JSONB, conflict_remote JSONB, last_error TEXT
+     )`,
+    `CREATE UNIQUE INDEX publication_claimed_idx ON publication_intents(user_id,link_id) WHERE state='claimed'`,
+    `CREATE INDEX publication_due_idx ON publication_intents(next_attempt_at,user_id) WHERE state='pending'`,
+    `CREATE INDEX publication_expired_idx ON publication_intents(lease_until,user_id) WHERE state='claimed'`,
+    `CREATE TABLE measurements (
+       user_id TEXT NOT NULL REFERENCES users ON DELETE CASCADE, id TEXT NOT NULL, PRIMARY KEY(user_id,id),
+       task_id TEXT, task_kind TEXT NOT NULL DEFAULT 'task' CHECK (task_kind='task'), reservation_id TEXT,
+       FOREIGN KEY(user_id,task_id,task_kind) REFERENCES agenda_items(user_id,id,kind) ON DELETE SET NULL (task_id),
+       FOREIGN KEY(user_id,reservation_id) REFERENCES reservations ON DELETE SET NULL (reservation_id),
+       title TEXT NOT NULL, category_id TEXT,
+       FOREIGN KEY(user_id,category_id) REFERENCES life_categories(user_id,id) ON DELETE SET NULL (category_id),
+       time_zone TEXT NOT NULL, revision INTEGER NOT NULL DEFAULT 1 CHECK (revision>0),
+       state TEXT NOT NULL CHECK (state IN ('running','paused','finalized')), needs_review BOOLEAN NOT NULL DEFAULT FALSE,
+       accepted_minutes INTEGER CHECK (accepted_minutes>=0), attribution_day DATE,
+       CHECK (state<>'finalized' OR accepted_minutes IS NOT NULL)
+     )`,
+    `CREATE TABLE time_segments (
+       user_id TEXT NOT NULL, id TEXT NOT NULL, PRIMARY KEY(user_id,id), measurement_id TEXT NOT NULL,
+       FOREIGN KEY(user_id,measurement_id) REFERENCES measurements ON DELETE CASCADE,
+       starts_at TIMESTAMPTZ NOT NULL, ends_at TIMESTAMPTZ CHECK (ends_at>=starts_at)
+     )`,
+    `CREATE UNIQUE INDEX time_segments_open_idx ON time_segments(user_id) WHERE ends_at IS NULL`,
+    `CREATE INDEX measurement_segments_idx ON time_segments(user_id,measurement_id,starts_at)`,
+    `CREATE TABLE command_receipts (
+       user_id TEXT NOT NULL REFERENCES users ON DELETE CASCADE, kind TEXT NOT NULL, command_id TEXT NOT NULL,
+       PRIMARY KEY(user_id,kind,command_id), signature TEXT NOT NULL, result JSONB NOT NULL
+     )`,
+    `CREATE FUNCTION bump_local_revision() RETURNS TRIGGER LANGUAGE plpgsql AS $$
+       BEGIN NEW.revision := OLD.revision + 1; RETURN NEW; END $$`,
+    ...["agenda_items","reservations","measurements"].map(table =>
+      `CREATE TRIGGER bump_local_revision BEFORE UPDATE ON ${table} FOR EACH ROW EXECUTE FUNCTION bump_local_revision()`),
   ],
 }];
 

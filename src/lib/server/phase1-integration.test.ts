@@ -74,7 +74,8 @@ test("1. ensureSchema es idempotente y conserva los cambios de flags", async () 
   await Promise.all([ensureSchema(ctx.db), ensureSchema(ctx.db)]);
   await ctx.db.query(`UPDATE feature_flags SET enabled_global = TRUE WHERE key = 'gemini_live_voice'`);
   await ensureSchema(ctx.db);
-  assert.deepEqual(await ctx.db.query(`SELECT id FROM schema_migrations ORDER BY id`), [{ id: "001_phase1_foundation" }, { id: "002_phase2a_google_calendar" }]);
+  assert.deepEqual(await ctx.db.query(`SELECT id FROM schema_migrations ORDER BY id`), [
+    { id: "001_phase1_foundation" }, { id: "002_phase2a_google_calendar" }, { id: "003_planning_tracking" }]);
   const flags = await ctx.db.query<{ key: string; enabled_global: boolean; enabled_for_developers: boolean }>(
     `SELECT key, enabled_global, enabled_for_developers FROM feature_flags ORDER BY key`);
   assert.deepEqual(flags.map(f => f.key), INITIAL_FLAGS.map(f => f.key).sort());
@@ -84,8 +85,9 @@ test("1. ensureSchema es idempotente y conserva los cambios de flags", async () 
   await ctx.db.query(`UPDATE feature_flags SET enabled_global = FALSE WHERE key = 'gemini_live_voice'`);
   const tables = await ctx.db.query<{ table_name: string }>(
     `SELECT table_name FROM information_schema.tables WHERE table_schema = 'public' ORDER BY table_name`);
-  assert.deepEqual(tables.map(t => t.table_name), ["agenda_items", "calendar_connections", "calendar_sources", "category_rules", "feature_flags",
-    "life_categories", "quota_usage_daily", "schema_migrations", "sync_logs", "user_sessions", "users"]);
+  assert.deepEqual(tables.map(t => t.table_name), ["agenda_items", "calendar_connections", "calendar_sources", "category_rules",
+    "command_receipts", "feature_flags", "life_categories", "measurements", "planning_preferences", "publication_intents",
+    "publication_links", "quota_usage_daily", "reservations", "schema_migrations", "sync_logs", "time_segments", "user_sessions", "users"]);
   assert.deepEqual(await api.systemHealth(ctx), { db: { ok: true, mode: "pglite" }, cache: { ok: true, mode: "memory" } });
 });
 
