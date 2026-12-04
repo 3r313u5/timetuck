@@ -16,7 +16,7 @@
   "repoUrl": "https://github.com/3r313u5/timetuck",
   "summary": "Agenda diaria y semanal que separa días civiles de instantes IANA, rechaza horas inexistentes o ambiguas en cambios DST y aísla cada cuenta en PostgreSQL y Valkey manteniendo un modo demo local intacto.",
   "liveNow": [
-    "Reservas y replanificación por vencimientos, temporizador, radiografía semanal y sugerencias de duración. Los webhooks de Google Calendar se verificaron en producción con altas, ediciones y borrados de prueba.",
+    "Reservas y replanificación por vencimientos, temporizador, radiografía semanal y sugerencias de duración. En producción se verificaron las notificaciones de alta, edición y borrado de Google Calendar y la renovación automática del canal con un calendario inactivo.",
     "Vista Semana con Hoy destacado, un segundo día ampliable y navegación de un día por pulsación.",
     "Fases 1 y 2A en vivo: multiusuario aislado en PostgreSQL + Valkey, categorías de vida AA, reglas deterministas, Panel Dev y conector bidireccional con Google Calendar (OAuth PKCE, sync incremental, conflictos ETag y webhooks).",
     "Núcleo temporal puro (días civiles vs. instantes IANA/DST con endExclusive) y modo demo local sin cuenta con copia de recuperación verificada."
