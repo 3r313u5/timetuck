@@ -2,6 +2,13 @@
 
 Agenda personal en español para planificar el día y consultar la semana. Incluye eventos con horario, bloques de día completo y tareas con vencimiento. La primera visita abre una agenda de ejemplo con fechas relativas al día actual en Madrid. Sin cuenta, los cambios se guardan en el navegador. Con cuenta, cada persona tiene un espacio propio y aislado en PostgreSQL con caché en Redis o Valkey.
 
+## Instalar en el móvil
+
+- **iPhone (Safari).** Abre TimeTuck, toca **Compartir** y elige **Añadir a pantalla de inicio**. Activa **Abrir como app web** si aparece y toca **Añadir**.
+- **Android (Chrome).** Abre TimeTuck, toca el menú de tres puntos y elige **Instalar aplicación** o **Añadir a pantalla de inicio**. Confirma la instalación.
+
+TimeTuck sigue necesitando conexión a Internet para cargar desde el icono de la pantalla de inicio.
+
 ## Desarrollo local
 
 Usa Node.js 22.13 o posterior y npm. Desde la raíz del proyecto, ejecuta:

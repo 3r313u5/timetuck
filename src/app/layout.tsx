@@ -7,7 +7,12 @@ const mono = JetBrains_Mono({ subsets: ["latin"], variable: "--mono", display: "
 export const metadata: Metadata = {
   title: "TimeTuck · Agenda personal",
   description: "Tu agenda diaria y semanal, con tareas, eventos y control de zonas horarias.",
-  icons: { icon: "/mark.svg" },
+  applicationName: "TimeTuck",
+  appleWebApp: { capable: true, title: "TimeTuck" },
+  icons: {
+    icon: "/mark.svg",
+    apple: { url: "/apple-touch-icon.png", sizes: "180x180", type: "image/png" },
+  },
 };
 const themeScript = "try{document.documentElement.dataset.theme=localStorage.getItem('timetuck.theme')==='light'?'light':'dark'}catch{document.documentElement.dataset.theme='dark'}";
 export default function RootLayout({ children }: Readonly<{ children: React.ReactNode }>) {
