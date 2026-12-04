@@ -33,20 +33,17 @@ export type DayActivitySummary = {
 
 const MAX_COMPACT_MARKS = 8;
 
+// Regiones exteriores cuyos controles actúan sobre la agenda sin cerrar el segundo detalle.
+// Solo se protegen sus controles interactivos y las etiquetas que los activan (con sus iconos,
+// como la zona horaria o «Ir a fecha»); huecos, rellenos y textos de esas regiones cuentan como «fuera».
+const KEEP_OPEN_REGIONS = [".top nav", ".toolbar", ".day-nav", ".filter-bar", ".filters", ".month-panel", ".notice"];
+const KEEP_OPEN_CONTROLS = ["a[href]", "button", "select", "input", "textarea", "label"];
+
 const KEEP_OPEN_SELECTOR = [
   "[data-week-keep-open]",
-  ".top nav",
-  ".day-nav",
-  ".jump",
-  ".month-panel",
-  ".toolbar",
-  // En filtros solo se protegen los controles reales: sus huecos vacíos cuentan como «fuera».
-  ".filter-bar button",
-  ".filters label",
-  ".filters select",
-  ".filters button",
-  ".notice",
+  // Capa modal propia: lo que ocurre dentro de un diálogo no afecta al lienzo de detrás.
   "dialog",
+  ...KEEP_OPEN_REGIONS.flatMap(region => KEEP_OPEN_CONTROLS.map(control => `${region} ${control}`)),
 ].join(",");
 
 /**
