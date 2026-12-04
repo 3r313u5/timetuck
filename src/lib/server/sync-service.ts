@@ -197,40 +197,50 @@ function decodeTokens(encrypted: string): OAuthTokens {
   return JSON.parse(decryptSecret(encrypted)) as OAuthTokens;
 }
 
+function revokedConnection() {
+  return new HttpError(401, "La autorización con Google Calendar ha sido revocada. Vuelve a conectar tu cuenta.", "connector_revoked");
+}
+
 async function ensureFreshTokens(
   ctx: AppContext,
   connection: ConnectionRecord,
   request: Request,
   force = false,
 ): Promise<OAuthTokens> {
+  if (connection.status === "revoked") throw revokedConnection();
   const current = decodeTokens(connection.encryptedTokens);
   if (!force && current.expiresAt > ctx.now().getTime() + TOKEN_REFRESH_BUFFER_MS) return current;
   if (!current.refreshToken) return current;
 
   const config = resolveGoogleConfig(ctx, request);
   if (!config.configured) return current;
-  try {
-    const next = await refreshGoogleToken(ctx.fetchFn ?? fetch, config, current.refreshToken, ctx.now());
-    const merged: OAuthTokens = { ...next, refreshToken: next.refreshToken ?? current.refreshToken };
-    await ctx.db.query(
-      `UPDATE calendar_connections SET encrypted_tokens = $2, status = 'active', last_error = NULL, updated_at = $3
-       WHERE id = $1 AND encrypted_tokens = $4`,
-      [connection.id, encryptSecret(JSON.stringify(merged)), ctx.now().toISOString(), connection.encryptedTokens],
+  const outcome = await refreshGoogleToken(ctx.fetchFn ?? fetch, config, current.refreshToken, ctx.now()).then(
+    next => ({ status: "active", tokens: { ...next, refreshToken: next.refreshToken ?? current.refreshToken }, error: null } as const),
+    (error: unknown) => ({
+      status: error instanceof GoogleApiError && error.oauthError === "invalid_grant" ? "revoked" : "error",
+      tokens: null,
+      error: sanitizeSyncError(error),
+    } as const),
+  );
+  await withAccountTransaction(ctx, connection.userId, async tx => {
+    const [persisted] = await tx.query<{ status: ConnectionRecord["status"]; encrypted_tokens: string }>(
+      `SELECT status, encrypted_tokens FROM calendar_connections WHERE id=$1 AND user_id=$2`,
+      [connection.id, connection.userId],
     );
-    return merged;
-  } catch (error) {
-    const revoked = error instanceof GoogleApiError && error.oauthError === "invalid_grant";
-    const summary = sanitizeSyncError(error);
-    await ctx.db.query(
-      `UPDATE calendar_connections SET status = $2, last_error = $3, updated_at = $4 WHERE id = $1 AND encrypted_tokens = $5`,
-      [connection.id, revoked ? "revoked" : "error", summary, ctx.now().toISOString(), connection.encryptedTokens],
+    if (!persisted || persisted.encrypted_tokens !== connection.encryptedTokens) {
+      throw new HttpError(503, "La conexión de Google cambió durante la renovación. Reintenta la operación.", "connector_changed");
+    }
+    if (persisted.status === "revoked") throw revokedConnection();
+    await tx.query(
+      `UPDATE calendar_connections SET encrypted_tokens=COALESCE($3,encrypted_tokens), status=$4, last_error=$5, updated_at=$6
+       WHERE id=$1 AND user_id=$2`,
+      [connection.id, connection.userId, outcome.tokens ? encryptSecret(JSON.stringify(outcome.tokens)) : null,
+        outcome.status, outcome.error, ctx.now().toISOString()],
     );
-    throw new HttpError(
-      revoked ? 401 : 502,
-      revoked ? "La autorización con Google Calendar ha sido revocada. Vuelve a conectar tu cuenta." : summary,
-      revoked ? "connector_revoked" : "connector_auth_failed",
-    );
-  }
+  });
+  if (outcome.tokens) return outcome.tokens;
+  if (outcome.status === "revoked") throw revokedConnection();
+  throw new HttpError(502, outcome.error, "connector_auth_failed");
 }
 
 async function googleSession(ctx: AppContext, connection: ConnectionRecord, request: Request) {
@@ -734,7 +744,6 @@ async function syncSourceRecord(
     source = mapSource(current, source.provider);
     if (direction === "webhook" && !source.selected) return null;
     const connection = await sourceConnection(ctx, source);
-    if (connection.status === "revoked") throw new HttpError(401, "Vuelve a conectar Google Calendar.", "connector_revoked");
     const session = await googleSession(ctx, connection, request);
 
     const linkSql = `SELECT * FROM publication_links WHERE user_id=$1 AND provider='google' AND external_account_id=$2 AND calendar_id=$3`;
@@ -990,7 +999,7 @@ async function syncSourceRecord(
   } catch (error) {
     const summary = sanitizeSyncError(error);
     const now = ctx.now();
-    if (error instanceof HttpError && error.code === "sync_in_progress") throw error;
+    if (error instanceof HttpError && ["sync_in_progress", "connector_changed"].includes(error.code)) throw error;
     await withAccountTransaction(ctx, user.id, tx => tx.query(
       `UPDATE calendar_sources SET last_error=$3, updated_at=$4 WHERE user_id=$1 AND id=$2`, [user.id, source.id, summary, now.toISOString()]));
     await recordSyncLog(ctx.db, {

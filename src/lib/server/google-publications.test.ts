@@ -156,6 +156,74 @@ function fakeCalendar(ctx: AppContext) {
   };
 }
 
+function holdFirstRefresh(ctx: AppContext) {
+  const fetchFn = ctx.fetchFn!;
+  const started = Promise.withResolvers<void>();
+  const response = Promise.withResolvers<Response>();
+  let attempts = 0;
+  ctx.fetchFn = async (input, init) => {
+    if (new URL(String(input)).pathname !== "/token"
+      || new URLSearchParams(String(init?.body)).get("grant_type") !== "refresh_token") return fetchFn(input, init);
+    if (++attempts === 1) {
+      started.resolve();
+      return response.promise;
+    }
+    return Response.json({ error: "invalid_grant" }, { status: 400 });
+  };
+  return { started: started.promise, respond: response.resolve, attempts: () => attempts };
+}
+
+test("una renovación exitosa tardía no reactiva una conexión ya revocada por el drenador", { timeout: 8000 }, async t => {
+  const f = await setup(t);
+  const fake = fakeCalendar(f.ctx);
+  f.advance(86_400_000);
+  const held = holdFirstRefresh(f.ctx);
+  const pull = assert.rejects(syncUserSources(f.ctx, f.user, scope.sourceId, request), { code: "connector_revoked" });
+  await held.started;
+  try {
+    await f.publish();
+    assert.equal(await drainGooglePublications(f.ctx, request, scope), 1);
+    const [revoked] = (await listConnectorState(f.ctx, "ana", request)).connections;
+    assert.equal(revoked.status, "revoked");
+  } finally {
+    held.respond(Response.json({ access_token: "fixture-late", expires_in: 3600 }));
+    await pull;
+  }
+  assert.equal(held.attempts(), 2);
+  assert.deepEqual(await f.ctx.db.query("SELECT status, encrypted_tokens=$1 AS original FROM calendar_connections WHERE id='conn-ana'", [f.token]),
+    [{ status: "revoked", original: true }]);
+  assert.equal((await f.intents())[0].state, "error");
+  assert.deepEqual(fake.calls, []);
+});
+
+test("un invalid_grant tardío respeta las credenciales de una reconexión OAuth", { timeout: 8000 }, async t => {
+  const f = await setup(t);
+  const fake = fakeCalendar(f.ctx);
+  f.advance(86_400_000);
+  const held = holdFirstRefresh(f.ctx);
+  const pull = assert.rejects(syncUserSources(f.ctx, f.user, scope.sourceId, request), { code: "connector_changed" });
+  await held.started;
+  try {
+    const { authUrl, stateCookie } = await startGoogleOAuth(f.ctx, f.user, request);
+    const url = new URL("/api/connectors/google/callback", request.url);
+    url.searchParams.set("state", new URL(authUrl).searchParams.get("state")!);
+    url.searchParams.set("code", "fixture");
+    const renewed = await completeGoogleOAuth(f.ctx, f.user, new Request(url, { headers: { cookie: stateCookie.split(";")[0] } }));
+    assert.ok(renewed.ok);
+    assert.equal(renewed.connectionId, "conn-ana");
+  } finally {
+    held.respond(Response.json({ error: "invalid_grant" }, { status: 400 }));
+    await pull;
+  }
+  const state = await listConnectorState(f.ctx, "ana", request);
+  assert.equal(state.connections[0].status, "active");
+  assert.equal(state.sources[0].lastError, null);
+  assert.equal(fake.calls.some(call => call.path.endsWith("/events")), false);
+  await syncUserSources(f.ctx, f.user, scope.sourceId, request);
+  assert.equal(held.attempts(), 1);
+  assert.ok(fake.calls.some(call => call.path.endsWith("/events")));
+});
+
 test("eco del alta antes del acuse, segunda revisión y emisor antiguo", async t => {
   const f = await setup(t);
   const fake = fakeCalendar(f.ctx);
