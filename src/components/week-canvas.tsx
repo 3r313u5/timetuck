@@ -40,8 +40,11 @@ const KEEP_OPEN_SELECTOR = [
   ".jump",
   ".month-panel",
   ".toolbar",
-  ".filter-bar",
-  ".filters",
+  // En filtros solo se protegen los controles reales: sus huecos vacíos cuentan como «fuera».
+  ".filter-bar button",
+  ".filters label",
+  ".filters select",
+  ".filters button",
   ".notice",
   "dialog",
 ].join(",");
@@ -175,7 +178,9 @@ export function WeekCanvas({
   const canvasRef = useRef<HTMLDivElement>(null);
   const viewportRef = useRef<HTMLDivElement>(null);
   const pointerStartedProtectedRef = useRef(false);
-  const pendingFocusDayRef = useRef<string | null>(null);
+  // Fecha que debe recibir el foco cuando su celda termine de abrirse o cerrarse,
+  // porque el botón activado se desmonta al cambiar entre celda compacta y ampliada.
+  const pendingFocusRef = useRef<{ day: string; expanded: boolean } | null>(null);
 
   const { todayInWeek, primaryDay, secondaryDay } = resolveWeekSelection(days, day, today);
   const activeDay = secondaryDay ?? primaryDay;
@@ -186,8 +191,8 @@ export function WeekCanvas({
     if (!secondaryDay || dialogOpen) return;
 
     function onKeyDown(event: globalThis.KeyboardEvent) {
-      if (event.key !== "Escape" || event.defaultPrevented) return;
-      pendingFocusDayRef.current = secondaryDay;
+      if (event.key !== "Escape" || event.defaultPrevented || !secondaryDay) return;
+      pendingFocusRef.current = { day: secondaryDay, expanded: false };
       onCloseSecondary();
     }
 
@@ -224,16 +229,19 @@ export function WeekCanvas({
     };
   }, [secondaryDay, dialogOpen, onCloseSecondary]);
 
-  // Tras cerrar el segundo detalle con teclado (Escape o botón), devuelve el foco a su celda compacta.
+  // Tras abrir una fecha compacta (Intro, Espacio o clic) el foco pasa a la fecha de su cabecera;
+  // tras cerrar el segundo detalle (Escape o botón) vuelve a su celda compacta.
   useEffect(() => {
-    const focusDay = pendingFocusDayRef.current;
-    if (!focusDay || secondaryDay !== null) return;
-    pendingFocusDayRef.current = null;
+    const pending = pendingFocusRef.current;
+    pendingFocusRef.current = null;
+    if (!pending) return;
+    const isExpanded = pending.day === primaryDay || pending.day === secondaryDay;
+    if (isExpanded !== pending.expanded) return;
     const trigger = canvasRef.current?.querySelector<HTMLElement>(
-      `[data-week-day="${focusDay}"] .week-day-trigger`,
+      `[data-week-day="${pending.day}"] .week-day-trigger`,
     );
     trigger?.focus();
-  }, [secondaryDay]);
+  }, [primaryDay, secondaryDay]);
 
   // En pantallas estrechas mantiene visible el día recién ampliado con desplazamiento horizontal local.
   useEffect(() => {
@@ -241,7 +249,8 @@ export function WeekCanvas({
     if (!viewport || !activeDay) return;
     const target = viewport.querySelector<HTMLElement>(`[data-week-day="${activeDay}"]`);
     if (!target || viewport.scrollWidth <= viewport.clientWidth) return;
-    const left = target.offsetLeft;
+    // Posición relativa al propio viewport: offsetLeft se mide contra el offsetParent (aquí body).
+    const left = target.getBoundingClientRect().left - viewport.getBoundingClientRect().left + viewport.scrollLeft;
     const right = left + target.offsetWidth;
     let nextLeft: number | null = null;
     if (left < viewport.scrollLeft) nextLeft = Math.max(0, left - 8);
@@ -269,8 +278,13 @@ export function WeekCanvas({
     nextTrigger?.focus();
   }
 
+  function openWithFocusRestore(dayToOpen: string) {
+    pendingFocusRef.current = { day: dayToOpen, expanded: true };
+    onSelectDay(dayToOpen);
+  }
+
   function closeWithFocusRestore(dayToRestore: string) {
-    pendingFocusDayRef.current = dayToRestore;
+    pendingFocusRef.current = { day: dayToRestore, expanded: false };
     onCloseSecondary();
   }
 
@@ -404,7 +418,7 @@ export function WeekCanvas({
                   className="week-day-trigger week-day-compact-btn"
                   aria-expanded="false"
                   aria-label={compactLabel}
-                  onClick={() => onSelectDay(bucket.day)}
+                  onClick={() => openWithFocusRestore(bucket.day)}
                   onKeyDown={e => handleTriggerKeyDown(e, dayIndex)}
                 >
                   <span className="week-day-weekday">{weekday}</span>
