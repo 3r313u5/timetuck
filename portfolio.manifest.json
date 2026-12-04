@@ -21,7 +21,7 @@
     "Núcleo temporal puro (días civiles vs. instantes IANA/DST con endExclusive) y modo demo local sin cuenta con copia de recuperación verificada."
   ],
   "nextUp": [
-    "Planificación y seguimiento del tiempo: reservas, replanificación y temporizador implementados y revisados en local. Pendientes las pruebas con dos conexiones PostgreSQL aisladas y Google Calendar real.",
+    "Planificación y seguimiento del tiempo: reservas, replanificación y temporizador implementados y revisados en local. Concurrencia verificada en PostgreSQL 18. Pendiente el recorrido con Google Calendar real.",
     "Fases 3–4: asistente visual con voz multimodal (cápsula HUD, bloques fantasma, confirmación en 1 clic)."
   ],
   "highlights": [
