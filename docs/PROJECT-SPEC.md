@@ -1,5 +1,7 @@
 # TimeTuck · Especificación Base del Proyecto
 
+> El alcance acordado para la próxima versión está en [Planificación y seguimiento del tiempo](NEXT-RELEASE-SPEC.md).
+
 > **Estado:** Fase 0 cerrada y decisiones base fijadas para empezar la construcción por etapas: primero modelo canónico, autenticación, PostgreSQL/Redis, conectores y asistente por voz; después, diseño e integración completa de la interfaz definitiva (*Lienzo elástico*).
 
 ---
