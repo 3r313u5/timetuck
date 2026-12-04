@@ -177,7 +177,12 @@ export function isCalendarItem(raw: unknown): raw is CalendarItem {
     || !["event", "task"].includes(i.kind ?? "") || !["open", "done"].includes(i.status ?? "")
     || !Object.hasOwn(certaintyLabels, i.certainty ?? "") || (i.deadline != null && !validDate(i.deadline))) return false;
   // Campos opcionales de categoría, origen y sincronización externa: ausentes o null son válidos.
-  if ((i.categoryId != null && (typeof i.categoryId !== "string" || !i.categoryId.trim()))
+  if ((i.deadlineZone != null && !validZone(i.deadlineZone))
+    || (i.estimateMinutes != null && (i.kind !== "task" || !Number.isSafeInteger(i.estimateMinutes)
+      || i.estimateMinutes <= 0 || i.estimateMinutes > 2147483647))
+    || (i.revision != null && (!Number.isSafeInteger(i.revision) || i.revision < 1))
+    || (i.busy != null && (typeof i.busy !== "boolean" || i.kind !== "event"))
+    || (i.categoryId != null && (typeof i.categoryId !== "string" || !i.categoryId.trim()))
     || (i.categoryLocked != null && typeof i.categoryLocked !== "boolean")
     || (i.sourceProvider != null && !SOURCE_PROVIDERS.includes(i.sourceProvider))
     || (i.sourceName != null && typeof i.sourceName !== "string")
@@ -218,6 +223,9 @@ export function diffCalendarItemPatch(current: CalendarItem, next: CalendarItem)
   if (next.certainty !== current.certainty) patch.certainty = next.certainty;
   if (!sameSchedule(current.schedule, next.schedule)) patch.schedule = next.schedule ?? null;
   if ((next.deadline ?? null) !== (current.deadline ?? null)) patch.deadline = next.deadline ?? null;
+  if ((next.deadlineZone ?? null) !== (current.deadlineZone ?? null)) patch.deadlineZone = next.deadlineZone ?? null;
+  if ((next.estimateMinutes ?? null) !== (current.estimateMinutes ?? null)) patch.estimateMinutes = next.estimateMinutes ?? null;
+  if (next.kind === "event" && (next.busy ?? true) !== (current.busy ?? true)) patch.busy = next.busy ?? true;
   // La categoría solo viaja cuando cambia: enviarla la marca como elegida a mano.
   if ((next.categoryId ?? null) !== (current.categoryId ?? null)) patch.categoryId = next.categoryId ?? null;
   return patch;

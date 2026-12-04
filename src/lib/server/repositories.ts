@@ -1,6 +1,7 @@
 // Repositorios SQL. Toda función recibe el userId autenticado y toda consulta filtra por user_id.
 import { randomUUID } from "node:crypto";
-import { addDays, isCalendarItem } from "../calendar-model.ts";
+import { DEFAULT_ZONE, addDays, diffCalendarItemPatch, isCalendarItem, validZone } from "../calendar-model.ts";
+import { withAccountTransaction } from "./account-transaction.ts";
 import type { CalendarItem, RemoteConflictSnapshot, Schedule, SyncStatus } from "../calendar-model.ts";
 import { CATEGORY_ICONS, DEFAULT_RULE_PRIORITY, MATCH_FIELDS, MATCH_TYPES, evaluateCategoryRules, isColorToken, slugify } from "../categories.ts";
 import type { CategoryRule, ColorToken, LifeCategory, MatchField, MatchType, RuleSubject } from "../categories.ts";
@@ -23,9 +24,10 @@ const invalid = (message: string) => new HttpError(400, message, "invalid");
 const has = (input: Input, key: string) => Object.hasOwn(input, key);
 
 // ---------- Agenda ----------
-const ITEM_COLUMNS = `id, title, kind, status, certainty, category_id, category_locked, source_provider, source_name,
+export const ITEM_COLUMNS = `id, title, kind, status, certainty, category_id, category_locked, source_provider, source_name,
   source_id, external_id, external_etag, external_updated_at, sync_status, sync_error, conflict_remote_json,
-  schedule_precision, schedule_start, schedule_end, schedule_zone, schedule_end_exclusive, deadline`;
+  schedule_precision, schedule_start, schedule_end, schedule_zone, schedule_end_exclusive, deadline,
+  deadline_zone, estimate_minutes, busy, revision`;
 export type AgendaRow = Record<string, unknown>;
 function parseConflict(raw: unknown): RemoteConflictSnapshot | null {
   if (typeof raw !== "string" || !raw) return null;
@@ -34,8 +36,7 @@ function parseConflict(raw: unknown): RemoteConflictSnapshot | null {
     return parsed && typeof parsed === "object" && typeof parsed.title === "string" ? parsed : null;
   } catch { return null; }
 }
-// Los campos de sincronización solo viajan en los elementos enlazados a un calendario conectado:
-// un elemento local conserva exactamente la forma de la Fase 1.
+// Las lecturas antiguas y las de planificación comparten la representación de agenda.
 export function mapAgendaItemRow(row: AgendaRow): CalendarItem {
   const item: CalendarItem = {
     id: String(row.id), title: String(row.title), kind: row.kind as CalendarItem["kind"], status: row.status as CalendarItem["status"],
@@ -59,6 +60,10 @@ export function mapAgendaItemRow(row: AgendaRow): CalendarItem {
     };
   }
   if (row.deadline) item.deadline = String(row.deadline);
+  if (row.deadline_zone && item.deadline) item.deadlineZone = String(row.deadline_zone);
+  if (item.kind === "task" && row.estimate_minutes != null) item.estimateMinutes = Number(row.estimate_minutes);
+  if (item.kind === "event" && row.busy != null) item.busy = row.busy === true;
+  if (row.revision != null) item.revision = Number(row.revision);
   return item;
 }
 const mapItem = mapAgendaItemRow;
@@ -74,6 +79,9 @@ function draftItem(input: Input, base?: CalendarItem): CalendarItem {
     schedule: pick("schedule") ?? null, deadline: pick("deadline") ?? null,
     sourceProvider: base?.sourceProvider ?? "local", sourceName: base?.sourceName ?? null,
   };
+  if (draft.deadline) draft.deadlineZone = pick("deadlineZone") ?? null;
+  if (draft.kind === "task" || has(input, "estimateMinutes")) draft.estimateMinutes = pick("estimateMinutes") ?? null;
+  if (draft.kind === "event") draft.busy = pick("busy") ?? true;
   if (!isCalendarItem(draft) || draft.title.length > 180) throw invalid("Revisa los datos del elemento: título, tipo, fechas y zona horaria.");
   const s = draft.schedule;
   // Solo se conservan los campos conocidos de la planificación.
@@ -100,17 +108,25 @@ async function ownedCategoryIds(db: SqlExecutor, userId: string) {
 async function assertOwnCategory(db: SqlExecutor, userId: string, categoryId: string) {
   if (!(await db.query(`SELECT 1 FROM life_categories WHERE id = $1 AND user_id = $2`, [categoryId, userId])).length) throw notFound("La categoría");
 }
+async function deadlineZone(db: SqlExecutor, userId: string, item: CalendarItem) {
+  if (!item.deadline) return null;
+  if (item.deadlineZone) return item.deadlineZone;
+  const [user] = await db.query<{ default_zone: string }>("SELECT default_zone FROM users WHERE id=$1", [userId]);
+  return validZone(user.default_zone) ? user.default_zone : DEFAULT_ZONE;
+}
+
 async function insertItem(db: SqlExecutor, userId: string, item: CalendarItem, now: Date) {
   const s = item.schedule;
   const rows = await db.query<Row>(
     `INSERT INTO agenda_items (id, user_id, title, kind, status, certainty, category_id, category_locked, source_provider, source_name,
        schedule_precision, schedule_start, schedule_end, schedule_zone, schedule_end_exclusive, deadline, created_at, updated_at,
-       source_id, external_id, external_etag, external_updated_at)
-     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $17, $18, $19, $20, $21) RETURNING ${ITEM_COLUMNS}`,
+       source_id, external_id, external_etag, external_updated_at, deadline_zone, estimate_minutes, busy)
+     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $17, $18, $19, $20, $21, $22, $23, $24) RETURNING ${ITEM_COLUMNS}`,
     [item.id, userId, item.title, item.kind, item.status, item.certainty, item.categoryId ?? null, item.categoryLocked === true,
       item.sourceProvider ?? "local", item.sourceName ?? null, s?.precision ?? null, s?.start ?? null, s?.end ?? null,
       s?.timeZone ?? null, s ? s.endExclusive : null, item.deadline ?? null, now.toISOString(),
-      item.sourceId ?? null, item.externalId ?? null, item.externalEtag ?? null, item.externalUpdatedAt ?? null]);
+      item.sourceId ?? null, item.externalId ?? null, item.externalEtag ?? null, item.externalUpdatedAt ?? null,
+      await deadlineZone(db, userId, item), item.estimateMinutes ?? null, item.busy ?? true]);
   return mapItem(rows[0]);
 }
 const invalidateAgenda = (ctx: AppContext, userId: string) => ctx.cache.del(agendaCacheKey(userId));
@@ -128,14 +144,18 @@ export async function getItem(ctx: AppContext, userId: string, id: string): Prom
   return mapItem(rows[0]);
 }
 
+export async function readAgendaItems(db: SqlExecutor, userId: string): Promise<CalendarItem[]> {
+  const rows = await db.query<Row>(`SELECT ${ITEM_COLUMNS} FROM agenda_items WHERE user_id = $1 ORDER BY created_at, id`, [userId]);
+  return rows.map(mapItem);
+}
+
 export async function listItems(ctx: AppContext, userId: string): Promise<CalendarItem[]> {
   const key = agendaCacheKey(userId);
   const cached = await ctx.cache.get(key);
   if (cached) {
     try { return JSON.parse(cached) as CalendarItem[]; } catch { /* Entrada ilegible: se consulta la base de datos. */ }
   }
-  const rows = await ctx.db.query<Row>(`SELECT ${ITEM_COLUMNS} FROM agenda_items WHERE user_id = $1 ORDER BY created_at, id`, [userId]);
-  const items = rows.map(mapItem);
+  const items = await readAgendaItems(ctx.db, userId);
   await ctx.cache.set(key, JSON.stringify(items), AGENDA_CACHE_TTL_SECONDS);
   return items;
 }
@@ -167,7 +187,7 @@ export async function createItem(ctx: AppContext, userId: string, input: Input, 
     const source = await ctx.db.query<Row>(`SELECT default_category_id FROM calendar_sources WHERE id = $1 AND user_id = $2`, [sourceId, userId]);
     sourceDefaultCategory = (source[0]?.default_category_id as string | null) ?? null;
   }
-  const item = await ctx.db.transaction(async tx => {
+  return withAccountTransaction(ctx, userId, async tx => {
     if (!sourceId) await assertItemRoom(tx, userId);
     if (chosen) {
       // Elegida a mano: queda bloqueada frente a las reglas.
@@ -179,8 +199,6 @@ export async function createItem(ctx: AppContext, userId: string, input: Input, 
     }
     return insertItem(tx, userId, draft, ctx.now());
   });
-  await invalidateAgenda(ctx, userId);
-  return item;
 }
 
 // Aplica la entrada del cliente sobre el elemento actual, con la misma política de categorías que al crear.
@@ -208,16 +226,26 @@ export async function updateItem(ctx: AppContext, userId: string, id: string, in
     pushed = await pushExternalUpdate(ctx, userId, before, await nextItem(ctx.db, userId, before, input), request,
       typeof input.baseEtag === "string" ? input.baseEtag : null);
   }
-  const item = await ctx.db.transaction(async tx => {
+  return withAccountTransaction(ctx, userId, async tx => {
     const current = await tx.query<Row>(`SELECT ${ITEM_COLUMNS} FROM agenda_items WHERE id = $1 AND user_id = $2 FOR UPDATE`, [id, userId]);
     if (!current[0]) throw notFound("El elemento");
     const base = mapItem(current[0]);
+    if ((isSynced(before) || isSynced(base)) && before.revision !== base.revision) {
+      throw new HttpError(409, "El elemento cambió durante la sincronización. Actualiza la agenda.", "sync_stale");
+    }
     const next = await nextItem(tx, userId, base, input);
+    if (!pushed && next.categoryLocked === base.categoryLocked && !Object.keys(diffCalendarItemPatch(base, next)).length) {
+      return base;
+    }
+    if (base.kind === "task" && next.kind !== "task") {
+      await tx.query("UPDATE reservations SET task_id=NULL WHERE user_id=$1 AND task_id=$2", [userId,id]);
+      await tx.query("UPDATE measurements SET task_id=NULL WHERE user_id=$1 AND task_id=$2", [userId,id]);
+    }
     const s = next.schedule;
     const rows = await tx.query<Row>(
       `UPDATE agenda_items SET title = $3, kind = $4, status = $5, certainty = $6, category_id = $7, category_locked = $8,
          schedule_precision = $9, schedule_start = $10, schedule_end = $11, schedule_zone = $12, schedule_end_exclusive = $13,
-         deadline = $14, updated_at = $15,
+         deadline = $14, updated_at = $15, deadline_zone = $19, estimate_minutes = $20, busy = $21,
          external_etag = CASE WHEN $16 THEN $17 ELSE external_etag END,
          external_updated_at = CASE WHEN $16 THEN $18::timestamptz ELSE external_updated_at END,
          sync_status = CASE WHEN $16 THEN 'synced' ELSE sync_status END,
@@ -226,11 +254,10 @@ export async function updateItem(ctx: AppContext, userId: string, id: string, in
        WHERE id = $1 AND user_id = $2 RETURNING ${ITEM_COLUMNS}`,
       [id, userId, next.title, next.kind, next.status, next.certainty, next.categoryId, next.categoryLocked, s?.precision ?? null,
         s?.start ?? null, s?.end ?? null, s?.timeZone ?? null, s ? s.endExclusive : null, next.deadline ?? null, ctx.now().toISOString(),
-        pushed !== null, pushed?.externalEtag ?? null, pushed?.externalUpdatedAt ?? null]);
+        pushed !== null, pushed?.externalEtag ?? null, pushed?.externalUpdatedAt ?? null,
+        await deadlineZone(tx, userId, next), next.estimateMinutes ?? null, next.busy ?? true]);
     return mapItem(rows[0]);
   });
-  await invalidateAgenda(ctx, userId);
-  return item;
 }
 
 export async function deleteItem(ctx: AppContext, userId: string, id: string, request?: Request, baseEtag?: string | null): Promise<void> {
@@ -243,9 +270,15 @@ export async function deleteItem(ctx: AppContext, userId: string, id: string, re
     // Y si el cliente borra sobre una versión que ya no es la última recibida de Google, 409 sync_stale.
     await pushExternalDelete(ctx, userId, base, request, baseEtag);
   }
-  const rows = await ctx.db.query(`DELETE FROM agenda_items WHERE id = $1 AND user_id = $2 RETURNING id`, [id, userId]);
-  if (!rows.length) throw notFound("El elemento");
-  await invalidateAgenda(ctx, userId);
+  await withAccountTransaction(ctx, userId, async tx => {
+    const [row] = await tx.query<Row>(`SELECT ${ITEM_COLUMNS} FROM agenda_items WHERE id=$1 AND user_id=$2 FOR UPDATE`, [id, userId]);
+    if (!row) throw notFound("El elemento");
+    const locked = mapItem(row);
+    if ((isSynced(base) || isSynced(locked)) && base.revision !== locked.revision) {
+      throw new HttpError(409, "El elemento cambió durante la sincronización. Actualiza la agenda.", "sync_stale");
+    }
+    await tx.query("DELETE FROM agenda_items WHERE id=$1 AND user_id=$2", [id, userId]);
+  });
 }
 
 // Sustituye la agenda local del usuario. Los ids recibidos se descartan y se generan nuevos.
@@ -258,18 +291,17 @@ export async function replaceItems(ctx: AppContext, userId: string, rawItems: un
     const input = raw as Input;
     return { draft: draftItem(input), category: categoryInput(input) ?? null, locked: input.categoryLocked === true };
   });
-  await ctx.db.transaction(async tx => {
+  return withAccountTransaction(ctx, userId, async tx => {
     const owned = await ownedCategoryIds(tx, userId);
     const rules = await rulesOf(tx, userId);
-    await tx.query(`DELETE FROM agenda_items WHERE user_id = $1 AND source_provider = 'local'`, [userId]);
+    await tx.query(`DELETE FROM agenda_items WHERE user_id = $1 AND source_provider = 'local' AND external_id IS NULL`, [userId]);
     for (const { draft, category, locked } of drafts) {
       const known = category && owned.has(category) ? category : null;
       const item = { ...draft, id: randomUUID(), categoryId: known ?? classify(draft, rules), categoryLocked: known !== null && locked };
       await insertItem(tx, userId, item, ctx.now());
     }
+    return readAgendaItems(tx, userId);
   });
-  await invalidateAgenda(ctx, userId);
-  return listItems(ctx, userId);
 }
 
 // ---------- Categorías ----------
@@ -343,7 +375,7 @@ export async function updateCategory(ctx: AppContext, userId: string, id: string
 }
 
 export async function deleteCategory(ctx: AppContext, userId: string, id: string): Promise<void> {
-  await ctx.db.transaction(async tx => {
+  await withAccountTransaction(ctx, userId, async tx => {
     const rows = await tx.query<Row>(`SELECT is_default FROM life_categories WHERE id = $1 AND user_id = $2 FOR UPDATE`, [id, userId]);
     if (!rows[0]) throw notFound("La categoría");
     if (rows[0].is_default === true) throw new HttpError(409, "Las categorías base no se pueden eliminar.", "default_category");
@@ -351,7 +383,6 @@ export async function deleteCategory(ctx: AppContext, userId: string, id: string
     await tx.query(`UPDATE agenda_items SET category_id = NULL, category_locked = FALSE WHERE user_id = $1 AND category_id = $2`, [userId, id]);
     await tx.query(`DELETE FROM life_categories WHERE id = $1 AND user_id = $2`, [id, userId]);
   });
-  await invalidateAgenda(ctx, userId);
 }
 
 // ---------- Reglas ----------
@@ -443,7 +474,7 @@ export async function deleteRule(ctx: AppContext, userId: string, id: string): P
 
 // Reaplica las reglas activas a los elementos sin bloqueo manual. Si ninguna regla coincide, el elemento no cambia.
 export async function applyRulesToItems(ctx: AppContext, userId: string): Promise<{ examined: number; updated: number }> {
-  const result = await ctx.db.transaction(async tx => {
+  return withAccountTransaction(ctx, userId, async tx => {
     const rules = await rulesOf(tx, userId);
     const rows = await tx.query<Row>(`SELECT ${ITEM_COLUMNS} FROM agenda_items WHERE user_id = $1 AND category_locked = FALSE ORDER BY created_at, id FOR UPDATE`, [userId]);
     let updated = 0;
@@ -456,8 +487,6 @@ export async function applyRulesToItems(ctx: AppContext, userId: string): Promis
     }
     return { examined: rows.length, updated };
   });
-  await invalidateAgenda(ctx, userId);
-  return result;
 }
 
 // ---------- Cuotas ----------

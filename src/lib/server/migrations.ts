@@ -1,8 +1,9 @@
 // Esquema SQL versionado. ensureSchema es idempotente y seguro con varias réplicas arrancando a la vez.
 import type { SqlExecutor } from "./db.ts";
 import { defaultPlanningPreferences } from "../planning-model.ts";
+import { DEFAULT_ZONE, validZone } from "../calendar-model.ts";
 
-interface Migration { id: string; statements: string[] }
+interface Migration { id: string; statements: string[]; backfill?: (tx: SqlExecutor) => Promise<void> }
 export const MIGRATIONS: readonly Migration[] = [{
   id: "001_phase1_foundation",
   statements: [
@@ -180,15 +181,18 @@ export const MIGRATIONS: readonly Migration[] = [{
     `UPDATE calendar_sources s SET refresh_pending = TRUE WHERE EXISTS
        (SELECT 1 FROM agenda_items a WHERE a.user_id=s.user_id AND a.source_id=s.id AND a.source_provider='google')`,
     `ALTER TABLE life_categories ADD UNIQUE (user_id,id)`,
+    `ALTER TABLE calendar_connections ADD UNIQUE (user_id,id)`,
+    `ALTER TABLE calendar_sources ADD FOREIGN KEY(user_id,connection_id) REFERENCES calendar_connections(user_id,id) ON DELETE CASCADE,
+       ADD FOREIGN KEY(user_id,default_category_id) REFERENCES life_categories(user_id,id) ON DELETE SET NULL (default_category_id)`,
+    `ALTER TABLE agenda_items ADD FOREIGN KEY(user_id,category_id) REFERENCES life_categories(user_id,id) ON DELETE SET NULL (category_id),
+       ADD FOREIGN KEY(user_id,source_id) REFERENCES calendar_sources(user_id,id) ON DELETE SET NULL (source_id)`,
+    `ALTER TABLE category_rules ADD FOREIGN KEY(user_id,category_id) REFERENCES life_categories(user_id,id) ON DELETE CASCADE`,
+    `ALTER TABLE sync_logs ADD FOREIGN KEY(user_id,source_id) REFERENCES calendar_sources(user_id,id) ON DELETE SET NULL (source_id)`,
     `CREATE TABLE planning_preferences (
        user_id TEXT PRIMARY KEY REFERENCES users ON DELETE CASCADE,
        time_zone TEXT NOT NULL, windows JSONB NOT NULL DEFAULT '${JSON.stringify(defaultPlanningPreferences("UTC").windows)}'
        CHECK (jsonb_typeof(windows)='array')
      )`,
-    `INSERT INTO planning_preferences (user_id,time_zone)
-       SELECT u.id,COALESCE(z.name,'Europe/Madrid') FROM users u LEFT JOIN pg_timezone_names z ON u.default_zone=z.name`,
-    `UPDATE agenda_items a SET deadline_zone=p.time_zone FROM planning_preferences p
-       WHERE p.user_id=a.user_id AND a.deadline IS NOT NULL`,
     `CREATE FUNCTION init_planning_preferences() RETURNS TRIGGER LANGUAGE plpgsql AS $$
        BEGIN INSERT INTO planning_preferences(user_id,time_zone) VALUES (NEW.id,NEW.default_zone); RETURN NEW; END $$`,
     `CREATE TRIGGER init_planning_preferences AFTER INSERT ON users
@@ -252,9 +256,21 @@ export const MIGRATIONS: readonly Migration[] = [{
      )`,
     `CREATE FUNCTION bump_local_revision() RETURNS TRIGGER LANGUAGE plpgsql AS $$
        BEGIN NEW.revision := OLD.revision + 1; RETURN NEW; END $$`,
-    ...["agenda_items","reservations","measurements"].map(table =>
-      `CREATE TRIGGER bump_local_revision BEFORE UPDATE ON ${table} FOR EACH ROW EXECUTE FUNCTION bump_local_revision()`),
   ],
+  async backfill(tx) {
+    // Intl acepta alias y variantes de mayúsculas que no coinciden literalmente con pg_timezone_names.
+    const zones = await tx.query<{ default_zone: string }>("SELECT DISTINCT default_zone FROM users");
+    for (const { default_zone: zone } of zones) {
+      await tx.query(`INSERT INTO planning_preferences(user_id,time_zone)
+        SELECT id,$2 FROM users WHERE default_zone=$1`, [zone, validZone(zone) ? zone : DEFAULT_ZONE]);
+    }
+    await tx.query(`UPDATE agenda_items a SET deadline_zone=p.time_zone FROM planning_preferences p
+      WHERE p.user_id=a.user_id AND a.deadline IS NOT NULL`);
+    for (const table of ["agenda_items", "reservations", "measurements"]) {
+      await tx.query(`CREATE TRIGGER bump_local_revision BEFORE UPDATE ON ${table}
+        FOR EACH ROW EXECUTE FUNCTION bump_local_revision()`);
+    }
+  },
 }];
 
 export const INITIAL_FLAGS = [
@@ -278,6 +294,7 @@ async function migrate(db: SqlExecutor) {
     for (const migration of MIGRATIONS) {
       if (applied.has(migration.id)) continue;
       for (const statement of migration.statements) await tx.query(statement);
+      await migration.backfill?.(tx);
       await tx.query(`INSERT INTO schema_migrations (id, applied_at) VALUES ($1, now())`, [migration.id]);
     }
     for (const flag of INITIAL_FLAGS) {
