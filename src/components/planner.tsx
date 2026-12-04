@@ -1,11 +1,11 @@
 "use client";
-import { useEffect, useState, useSyncExternalStore } from "react";
+import { useCallback, useEffect, useState, useSyncExternalStore } from "react";
 import { AlignLeft, CalendarCheck, CalendarDays, CalendarRange, Check, ChevronDown, ChevronLeft, ChevronRight, Clock3, Code2, Database, Globe2, Info, Layers, ListChecks, Plus, RotateCcw, SlidersHorizontal, Sparkles, Trash2 } from "lucide-react";
 import { DEFAULT_ZONE, ZONES, addDays, certaintyLabels, dayKey, formatDay, itemsForDay, itemsForWeek, moveToDay, validDay } from "@/lib/calendar-model";
 import type { CalendarItem, Certainty, Kind, Status } from "@/lib/calendar-model";
 import { demoAgenda } from "@/lib/storage";
 import { AuthDialog, type AuthMode } from "./account";
-import { AgendaList, AgendaRow, TaskProgress, WeekHeading, isTimed } from "./agenda-list";
+import { AgendaList, TaskProgress, isTimed } from "./agenda-list";
 import { CategoriesDialog, CategoryBalance } from "./categories";
 import { ConnectorsDialog, ConnectorsPanel, connectorCallbackMessage } from "./connectors";
 import { DevPanel } from "./dev-panel";
@@ -13,6 +13,7 @@ import { Modal, NewItem } from "./dialogs";
 import { Header } from "./header";
 import { Hourglass } from "./hourglass";
 import { MonthCalendar } from "./month-calendar";
+import { WeekCanvas } from "./week-canvas";
 import { addItem, changeItem, errorText, removeItem, replaceAgenda, resolveConflict, useAgenda, useClock } from "./use-agenda";
 import { signOut, useSession } from "./use-session";
 
@@ -77,10 +78,17 @@ export function Planner() {
   const matches = (i: CalendarItem) => (kind === "all" || kind === i.kind) && (status === "all" || status === i.status) && (certainty === "all" || certainty === i.certainty)
     && (category === "all" || (category === "none" ? !classified(i) : i.categoryId === category));
   const visible = daily.filter(matches);
+  const weekDays = days.map(d => ({ day: d.day, items: d.items.filter(matches) }));
   const hasFilters = kind !== "all" || status !== "all" || certainty !== "all" || category !== "all";
   const guest = session.status === "ready" && session.backendConfigured && !session.user;
   function resetFilters() { setKind("all"); setStatus("all"); setCertainty("all"); setPickedCategory("all"); }
   function navigate(date: string) { if (validDay(date)) { setPicked(date === today ? "" : date); setNotice(""); } }
+  function changeZone(nextZone: string) {
+    setZone(nextZone);
+    if (now !== null && picked && picked === dayKey(now, nextZone)) setPicked("");
+  }
+  const closeSecondary = useCallback(() => { setPicked(""); }, []);
+  function openDay(date: string) { navigate(date); setWeekly(false); }
   function openDialog(next: Dialog) { setDialog(next); setActionError(""); setNotice(""); }
   async function run(operation: () => Promise<unknown>, message: string) {
     try { await operation(); setNotice(message); setActionError(""); return true; }
@@ -121,7 +129,7 @@ export function Planner() {
       <div className="toolbar">
         <div className="seg" role="group" aria-label="Vista de la agenda"><button aria-pressed={!weekly} onClick={() => setWeekly(false)}><AlignLeft />Hoy</button>
           <button aria-pressed={weekly} onClick={() => setWeekly(true)}><CalendarRange />Semana</button></div>
-        <div className="toolbar-right"><label className="zone-select"><Globe2 /><select aria-label="Zona horaria de visualización" value={zone} onChange={e => setZone(e.target.value)}>
+        <div className="toolbar-right"><label className="zone-select"><Globe2 /><select aria-label="Zona horaria de visualización" value={zone} onChange={e => changeZone(e.target.value)}>
           {ZONES.map(z => <option key={z}>{z}</option>)}</select><ChevronDown /></label>
           <button className="primary" disabled={!ready || !!error} onClick={() => openDialog("new")}><Plus />Nuevo elemento</button></div>
       </div>
@@ -133,9 +141,9 @@ export function Planner() {
       <div className="notice" role="status">{notice && <><Check />{notice}<button onClick={() => setNotice("")} aria-label="Cerrar aviso">×</button></>}</div>
       <div className="workspace"><div className="agenda-main">
         <div className="agenda-heading"><h2>{weekly ? "Vista semanal" : "Mi agenda"}</h2><div className="day-nav">
-          <button disabled={!day} aria-label={weekly ? "Semana anterior" : "Día anterior"} title={weekly?"Semana anterior":"Ayer / día anterior"} onClick={() => navigate(addDays(day,weekly?-7:-1))}><ChevronLeft /></button>
+          <button disabled={!day} aria-label="Día anterior" title="Día anterior" onClick={() => navigate(addDays(day,-1))}><ChevronLeft /></button>
           <button onClick={() => navigate(today)}>Hoy</button>
-          <button disabled={!day} aria-label={weekly ? "Semana siguiente" : "Día siguiente"} title={weekly?"Semana siguiente":"Mañana / día siguiente"} onClick={() => navigate(addDays(day,weekly?7:1))}><ChevronRight /></button>
+          <button disabled={!day} aria-label="Día siguiente" title="Día siguiente" onClick={() => navigate(addDays(day,1))}><ChevronRight /></button>
           <label className="jump" title="Ir a fecha exacta"><CalendarDays /><input aria-label="Ir a fecha exacta" type="date" value={day} onClick={e => { try { e.currentTarget.showPicker(); } catch { /* Selector nativo. */ } }} onChange={e => navigate(e.target.value)} /></label>
         </div></div>
         <div className="filter-bar"><div className="pills" role="group" aria-label="Tipo de elemento visible">{([["all","Todo"],["event","Eventos"],["task","Tareas"]] as const).map(([v,l]) =>
@@ -145,12 +153,10 @@ export function Planner() {
           <label>Certeza<select aria-label="Certeza" value={certainty} onChange={e => setCertainty(e.target.value as typeof certainty)}><option value="all">Todas</option>{Object.entries(certaintyLabels).map(([v,l]) => <option key={v} value={v}>{l}</option>)}</select></label>
           <label>Categoría<select aria-label="Categoría" value={category} onChange={e => setPickedCategory(e.target.value)}><option value="all">Todas</option>{categories.map(c => <option key={c.id} value={c.id}>{c.label}</option>)}<option value="none">Sin clasificar</option></select></label>
           {hasFilters && <button className="text-btn" onClick={resetFilters}>Restablecer</button>}</div>}
-        {!day || !ready ? <p className="empty-row" aria-busy="true">Cargando agenda…</p> : weekly ? <div className="week-list">{days.map(d => {
-          const list = d.items.filter(matches);
-          return <section key={d.day}><WeekHeading day={d.day} count={list.length} open={() => { navigate(d.day); setWeekly(false); }}/>
-            {list.length ? <div className="rows">{list.map((item,index) => <AgendaRow key={item.id} {...{item,index,day:d.day,...rowProps}} />)}</div>
-              : <p className="week-empty">{hasFilters ? "Sin coincidencias." : "Sin elementos."}</p>}</section>;
-        })}</div> : (visible.length ? <AgendaList {...{items:visible,day,...rowProps}} /> :
+        {!day || !ready ? <p className="empty-row" aria-busy="true">Cargando agenda…</p> : weekly ? <WeekCanvas
+          days={weekDays} day={day} hasFilters={hasFilters} dialogOpen={dialog !== null}
+          onSelectDay={navigate} onCloseSecondary={closeSecondary} onOpenDay={openDay} onResetFilters={resetFilters}
+          {...rowProps} /> : (visible.length ? <AgendaList {...{items:visible,day,...rowProps}} /> :
           <div className="empty"><CalendarCheck/><h3>{hasFilters ? "Sin coincidencias" : "Tienes el día libre"}</h3>
             <p>{hasFilters ? "Prueba con otros filtros para ver más elementos." : "Añade un evento o una tarea para este día."}</p>
             <button className="secondary" disabled={!!error} onClick={() => hasFilters ? resetFilters() : openDialog("new")}>{hasFilters ? "Restablecer filtros" : "Nuevo elemento"}</button></div>)}

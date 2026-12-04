@@ -5,7 +5,7 @@
   "order": 1,
   "featured": true,
   "title": "TimeTuck",
-  "subtitle": "Agenda personal determinista · Vista Hoy",
+  "subtitle": "Agenda personal determinista · Vista Hoy y Lienzo semanal",
   "tagline": "Planificador multiusuario con zonas IANA, validación DST y aislamiento en PostgreSQL",
   "category": "Micro-SaaS · Productividad",
   "phase": "Fase 2A en vivo · Google Calendar bidireccional",
@@ -16,14 +16,16 @@
   "repoUrl": "https://github.com/3r313u5/timetuck",
   "summary": "Agenda diaria y semanal que separa días civiles de instantes IANA, rechaza horas inexistentes o ambiguas en cambios DST y aísla cada cuenta en PostgreSQL y Valkey manteniendo un modo demo local intacto.",
   "liveNow": [
+    "Vista Semana con Hoy destacado, un segundo día ampliable y navegación de un día por pulsación.",
     "Fases 1 y 2A en vivo: multiusuario aislado en PostgreSQL + Valkey, categorías de vida AA, reglas deterministas, Panel Dev y conector bidireccional con Google Calendar (OAuth PKCE, sync incremental, conflictos ETag y webhooks).",
     "Núcleo temporal puro (días civiles vs. instantes IANA/DST con endExclusive) y modo demo local sin cuenta con copia de recuperación verificada."
   ],
   "nextUp": [
     "Fase 2B: conector bidireccional con Notion Databases API sobre el mismo contrato CalendarConnector.",
-    "Fases 3–4: asistente visual con voz multimodal (cápsula HUD, bloques fantasma, confirmación en 1 clic) e interfaz definitiva Lienzo elástico."
+    "Fases 3–4: asistente visual con voz multimodal (cápsula HUD, bloques fantasma, confirmación en 1 clic)."
   ],
   "highlights": [
+    "Lienzo semanal de lunes a domingo con marcas de actividad, navegación por teclado, adaptación a móvil y movimiento reducido.",
     "Sesiones validadas contra PostgreSQL sin caché de sesión, cifrado AES-256-GCM de tokens OAuth y protección multipestaña X-TimeTuck-User.",
     "Batería automatizada con node:test, PGlite e ioredis cubriendo zonas IANA/DST, aislamiento entre cuentas y sincronización/conflictos de Google Calendar.",
     "Contenedor Next.js 16 standalone desplegado en Coolify sobre Oracle Cloud ARM64."
@@ -31,5 +33,5 @@
   "stack": ["Next.js 16", "TypeScript", "PostgreSQL", "Redis / Valkey", "IANA / DST", "Docker"],
   "ecosystemRole": "Centro temporal y de vida del ecosistema: organiza ámbitos Profesional, Personal y Tiempo libre y recibirá las sesiones planificadas de OpenRep.",
   "connectsTo": ["openrep"],
-  "liveHint": "Subdominio HTTPS propio · Fase 2A desplegada"
+  "liveHint": "Subdominio HTTPS propio · Fase 2A con lienzo semanal"
 }
