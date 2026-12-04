@@ -170,7 +170,7 @@ export const MIGRATIONS: readonly Migration[] = [{
     `ALTER TABLE agenda_items
        ADD UNIQUE (user_id,id,kind),
        ADD COLUMN revision INTEGER NOT NULL DEFAULT 1 CHECK (revision > 0),
-       ADD COLUMN estimate_minutes INTEGER CHECK (estimate_minutes > 0 AND kind = 'task'),
+       ADD COLUMN estimate_minutes INTEGER CHECK (estimate_minutes IS NULL OR (estimate_minutes > 0 AND kind = 'task')),
        ADD COLUMN deadline_zone TEXT,
        ADD COLUMN busy BOOLEAN NOT NULL DEFAULT TRUE`,
     `ALTER TABLE calendar_sources ADD UNIQUE (user_id,id),
