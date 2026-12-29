@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { dayKey } from "../../calendar-model.ts";
-import type { ConfirmRequest, PlanningPreferences, ReplanRequest, SearchRequest } from "../../planning-model.ts";
+import type { ConfirmRequest, PlanningPreferences, PlanningSnapshot, ReplanRequest, SearchRequest } from "../../planning-model.ts";
 import { replanPlanning, searchPlanning, taskPendingMinutes } from "../../planning/index.ts";
 import { createPlanningContext } from "../../planning/availability.ts";
 import { length, overlaps, toSpan } from "../../planning/intervals.ts";
@@ -45,10 +45,11 @@ export function createPlanningService({ readPublications, enqueueReservation }: 
   async function reorganize(ctx: AppContext, userId: string, value: unknown) {
     try {
       const command = parseReorganizeCommand(value);
-      return await withAccountTransaction(ctx, userId, tx =>
-        withCommandReceipt(tx, userId, REORGANIZE_KIND, command.commandId, command, async () => {
-          const current = await completeSnapshot(tx, userId);
-          const receipt = prepareReorganization(current, command, ctx.now(), randomUUID);
+      return await withAccountTransaction(ctx, userId, async tx => {
+        let original: PlanningSnapshot | undefined;
+        const result = await withCommandReceipt(tx, userId, REORGANIZE_KIND, command.commandId, command, async () => {
+          original = await completeSnapshot(tx, userId);
+          const receipt = prepareReorganization(original, command, ctx.now(), randomUUID);
           const deletedIds: string[] = [];
           for (const { before, after } of receipt.changes) {
             if (before) await writeReservation(tx, userId, after);
@@ -57,9 +58,12 @@ export function createPlanningService({ readPublications, enqueueReservation }: 
           }
           const stored = await snapshot(tx, userId);
           verifyReorganization(stored, receipt, await readDeletedReservations(tx, userId, deletedIds));
-          checkReorganizationTime(receipt, ctx.now());
           return receipt;
-        }));
+        });
+        // Solo una operación nueva debe pasar el reloj después de insertar el recibo.
+        if (original) checkReorganizationTime(result, ctx.now(), original, command);
+        return result;
+      });
     } catch (error) {
       if (error instanceof ReorganizationError) {
         throw new HttpError(error.status, error.message, error.status === 409 ? "reorganization_changed" : "invalid_planning");

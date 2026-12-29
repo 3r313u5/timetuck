@@ -58,6 +58,7 @@ function request<T>(operation: () => IDBRequest<T>): Promise<T> {
 
 export class DemoTransaction {
   private readonly tx: IDBTransaction;
+  verifyState?: (stored: DemoState) => Promise<void>;
 
   constructor(tx: IDBTransaction) { this.tx = tx; }
 
@@ -218,7 +219,15 @@ export class DemoDatabase {
     return this.run("readwrite", async tx => {
       const state = await this.initialize(tx, replacement);
       const result = await work(state, tx);
-      if (result.changed) await tx.put("state", AGENDA, state);
+      if (result.changed) {
+        await tx.put("state", AGENDA, state);
+        // Aún es posible abortar las dos escrituras (estado y recibo).
+        if (tx.verifyState) {
+          const stored = await tx.get<DemoState>("state", AGENDA);
+          if (!stored) throw storageError(undefined);
+          await tx.verifyState(storedState(stored));
+        }
+      }
       return result;
     });
   }

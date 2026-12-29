@@ -24,13 +24,18 @@ export function localIdentity(item: CalendarItem) {
     && (!item.syncStatus || item.syncStatus === "synced");
 }
 
-export function requireState(snapshot: PlanningSnapshot): ReorganizationState {
+export function hasReorganizationState(snapshot: PlanningSnapshot): snapshot is PlanningSnapshot & { reorganization: ReorganizationState } {
   const state = snapshot.reorganization;
-  if (!state || !Array.isArray(state.localItemIds) || !Array.isArray(state.measurements)
-    || !Array.isArray(state.deleted) || state.last === undefined) {
+  return !!state && Array.isArray(state.localItemIds) && Array.isArray(state.measurements) && Array.isArray(state.deleted)
+    && (state.last === null || (!!state.last && Array.isArray(state.last.changes) && Array.isArray(state.last.balances)
+      && Array.isArray(state.last.eventEnds)));
+}
+
+export function requireState(snapshot: PlanningSnapshot): ReorganizationState {
+  if (!hasReorganizationState(snapshot)) {
     throw new ReorganizationError("Faltan datos de la agenda. Actualízala antes de reorganizar.");
   }
-  return state;
+  return snapshot.reorganization;
 }
 
 function measured(schedule?: Schedule | null) {
@@ -69,6 +74,14 @@ export function reorganizeOptions(snapshot: PlanningSnapshot, now: Date) {
   const inProgress = new Set(unfinished.map(row => row.taskId));
   const runningBlocks = new Set(unfinished.map(row => row.reservationId));
   const reservations = snapshot.reservations.filter(row => !row.deletedAt).sort(byTime);
+  const deadlines = new Map<string, string>();
+  function deadlineFor(task: CalendarItem) {
+    if (!validDay(task.deadline)) return taskDeadline(task, timeZone);
+    const key = (task.deadlineZone ?? timeZone) + "/" + task.deadline;
+    const deadline = deadlines.get(key) ?? taskDeadline(task, timeZone)!;
+    deadlines.set(key, deadline);
+    return deadline;
+  }
   const tasks = snapshot.items.filter(item => item.kind === "task").map(task => {
     const rows = reservations.filter(row => row.taskId === task.id);
     const legacy = measured(task.schedule);
@@ -76,8 +89,10 @@ export function reorganizeOptions(snapshot: PlanningSnapshot, now: Date) {
     if (legacy) intervals.push(legacy);
     const pending = taskPendingMinutes(snapshot, task);
     const reserved = intervals.reduce((total, span) => total + minutes(span), 0);
-    const deadline = taskDeadline(task, timeZone);
-    const due = !!deadline && dayKey(Date.parse(deadline) - Number(validDay(task.deadline)), timeZone) === day;
+    const deadline = deadlineFor(task);
+    // Hoy muestra el día escrito de un plazo civil. Su límite absoluto puede
+    // caer en otro día de la franja. También ofrecer la tarea ese último día.
+    const due = task.deadline === day || (!!deadline && dayKey(Date.parse(deadline) - Number(validDay(task.deadline)), timeZone) === day);
     const forToday = occursOn(task, day, timeZone) || due || rows.some(row => overlaps(toSpan(row), today));
     let reason: string | null = null;
     if (!local.has(task.id) || !localIdentity(task) || !task.revision) reason = "Origen externo o sin verificar";
@@ -222,4 +237,27 @@ export function reorganizationCalendar(snapshot: PlanningSnapshot, day: string, 
     return { day: date, start, end, working };
   });
   return { ...context, days, revisions, coverageLimited, notices: [...warnings].sort(compareId) };
+}
+
+// Las tarjetas normales ya detectan intervalos medibles. Para las reservas del
+// último plan también cuentan el otro lado de un conflicto y las citas sin fin.
+// Una aclaración solo sigue siendo válida para la misma revisión de esa cita.
+export function reorganizationClashes(snapshot: PlanningSnapshot) {
+  const last = hasReorganizationState(snapshot) && snapshot.reorganization.last;
+  const clashes = new Set<string>();
+  if (!last) return clashes;
+  const sources = new Set(snapshot.sources.filter(counted).map(source => source.id));
+  const items = snapshot.items.filter(item => (openAppointment(item) || item.conflictRemote)
+    && (!item.sourceId || sources.has(item.sourceId)));
+  if (!items.length) return clashes;
+  const ends = last.eventEnds.filter(end => items.some(item => item.id === end.itemId && item.revision === end.revision
+    && openAppointment(item) && !item.conflictRemote));
+  const { commitments } = reorganizationCalendar({
+    ...snapshot, items, publications: [], preferences: { timeZone: last.timeZone, windows: [] },
+  }, last.day, ends);
+  const affected = new Set(last.changes.map(change => change.after.id));
+  for (const row of snapshot.reservations) {
+    if (!row.deletedAt && affected.has(row.id) && commitments.some(span => overlaps(toSpan(row), span))) clashes.add(row.id);
+  }
+  return clashes;
 }

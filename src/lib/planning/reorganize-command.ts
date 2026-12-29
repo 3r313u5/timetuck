@@ -1,4 +1,4 @@
-import { dayKey } from "../calendar-model.ts";
+import { dayKey, validDay } from "../calendar-model.ts";
 import type { CalendarItem } from "../calendar-model.ts";
 import type { Interval, PlanningSnapshot, Reservation } from "../planning-model.ts";
 import { taskPendingMinutes } from "./availability.ts";
@@ -75,8 +75,22 @@ function apply(snapshot: PlanningSnapshot, command: Extract<ReorganizeCommand, {
 }
 
 // También se ejecuta después de las escrituras y antes de publicar el recibo.
-export function checkReorganizationTime(receipt: ReorganizationReceipt, now: Date) {
-  if (receipt.action === "apply" && dayKey(now, receipt.timeZone) !== receipt.day) changedPlan();
+export function checkReorganizationTime(receipt: ReorganizationReceipt, now: Date, original: PlanningSnapshot, command: ReorganizeCommand) {
+  if (command.action === "apply") {
+    const { request } = command;
+    if (dayKey(now, receipt.timeZone) !== receipt.day || (request.startMode === "time" && Date.parse(request.start) <= +now)) changedPlan();
+    // Un bloque de una tarea elegida puede empezar durante la transacción,
+    // incluso si se mantuvo en su sitio y no figura en el cambio mínimo.
+    const checkedAt = Date.parse(receipt.at);
+    const started = (start: string) => {
+      const time = Date.parse(start);
+      return checkedAt < time && time <= +now;
+    };
+    const selected = new Set(request.tasks.map(task => task.taskId));
+    if (original.reservations.some(row => !row.deletedAt && row.taskId && selected.has(row.taskId) && started(row.start))
+      || original.items.some(item => selected.has(item.id) && item.schedule?.end && !validDay(item.schedule.start)
+        && started(item.schedule.start))) changedPlan();
+  }
   for (const { before, after, unstarted } of receipt.changes) {
     if ((before && !before.deletedAt && Date.parse(before.start) <= +now && !(receipt.action === "apply" && unstarted))
       || (!after.deletedAt && Date.parse(after.start) <= +now && !(receipt.action === "undo" && unstarted))) {
@@ -135,7 +149,7 @@ function undo(snapshot: PlanningSnapshot, command: Extract<ReorganizeCommand, { 
     at, changes, balances: last.balances.map(({ task, before, after }) => ({ task, before: after, after: before })),
     measurements: [], otherReservations: [], eventEnds: [],
   };
-  checkReorganizationTime(result, now);
+  checkReorganizationTime(result, now, snapshot, command);
   const calendar = reorganizationCalendar(snapshot, last.day, last.eventEnds);
   const occupied = calendar.commitments.concat(calendar.reservations.filter(row => !touched.has(row.id)).map(toSpan));
   // Comprobar el plan actual y la inversa por separado permite intercambiar dos
@@ -162,7 +176,8 @@ function undo(snapshot: PlanningSnapshot, command: Extract<ReorganizeCommand, { 
 
 export function prepareReorganization(snapshot: PlanningSnapshot, command: ReorganizeCommand, now: Date,
   newId: () => string): ReorganizationReceipt {
-  const receipt = command.action === "apply" ? apply(snapshot, command, now, newId) : undo(snapshot, command, now);
-  checkReorganizationTime(receipt, now);
+  if (command.action === "undo") return undo(snapshot, command, now);
+  const receipt = apply(snapshot, command, now, newId);
+  checkReorganizationTime(receipt, now, snapshot, command);
   return receipt;
 }

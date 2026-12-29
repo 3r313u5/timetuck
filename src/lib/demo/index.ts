@@ -202,8 +202,12 @@ export class DemoRepository implements CalendarRepository {
         }
         state.reservations = [...rows.values()];
         state.lastReorganizationId = receipt.commandId;
-        verifyReorganization(project(state), receipt, state.reservations.filter(row => !!row.deletedAt));
-        checkReorganizationTime(receipt, this.clock());
+        tx.verifyState = async stored => {
+          const effective = await completeSnapshot(stored, tx);
+          if (canonical(effective.reorganization?.last) !== canonical(receipt)) changedPlan();
+          verifyReorganization(effective, receipt, stored.reservations.filter(row => !!row.deletedAt));
+          checkReorganizationTime(receipt, this.clock(), snapshot, input);
+        };
         return receipt;
       });
     } catch (error) {

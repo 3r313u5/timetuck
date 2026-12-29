@@ -236,14 +236,15 @@ test("cuenta · una publicación concurrente protege la reserva aun siendo escri
   assert.deepEqual(await publications(), linked);
 });
 
-function onFirstWrite(ctx: AppContext, effect: (tx: SqlExecutor, id: string) => Promise<void>): AppContext {
+function onFirstWrite(ctx: AppContext, effect: (tx: SqlExecutor, id: string) => Promise<void>,
+  match = /^(INSERT INTO|UPDATE) reservations/i): AppContext {
   const { db } = ctx;
   let triggered = false;
   return { ...ctx, db: { mode: db.mode, query: db.query.bind(db),
     transaction: work => db.transaction(tx => work({ ...tx,
       query: async <T>(sql: string, params: SqlParams = []) => {
         const rows = await tx.query<T>(sql, params);
-        if (!triggered && /^(INSERT INTO|UPDATE) reservations/i.test(sql)) {
+        if (!triggered && match.test(sql)) {
           triggered = true;
           await effect(tx, String(params[1]));
         }
@@ -272,6 +273,22 @@ test("cuenta · rollback de reservas, pausa y recibo tras primera escritura, com
   assert.equal((await snapshot()).reservations.length, 3);
   assert.deepEqual(await receipts(), [{ command_id: "aplicar" }]);
   assert.equal((await apply(undo)).action, "undo");
+});
+
+test("cuenta · revierte si durante el guardado arranca un bloque seleccionado que iba a mantener su hora", async t => {
+  const { task, reserve, ctx, service, snapshot, preview, receipts, clock } = await fixture(t);
+  const a = await task("A");
+  await reserve("r", a.id, "09:00", "09:20");
+  await task("B");
+  const state = await snapshot();
+  const cmd = preview(state);
+  const [kept, added] = cmd.proposal.tasks;
+  assert.equal(kept.origins[0].destinations[0].start, at("09:00"));
+  assert.equal(added.origins[0].destinations[0].start, at("09:20"));
+  const advancing = onFirstWrite(ctx, async () => { clock(at("09:00")); }, /^INSERT INTO command_receipts/i);
+  await assert.rejects(service.reorganize(advancing, "ana", cmd), conflict);
+  assert.deepEqual((await snapshot()).reservations, state.reservations);
+  assert.deepEqual(await receipts(), []);
 });
 
 test("cuenta · recuperar sin hueco deja el saldo en la bandeja y deshacer revisa la baja y los ocupados", async t => {

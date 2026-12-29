@@ -189,6 +189,10 @@ export function reorganizeToday(snapshot: PlanningSnapshot, request: ReorganizeR
   if (preferred && jobs[0].deadline < preferred.deadline) {
     notices.add("Se atiende antes a «" + jobs[0].plan.title + "» porque vence antes que tu prioridad.");
   }
+  if (energy === "low" && request.stepMinutes < request.minimumMinutes
+    && request.tasks.some(task => task.split && task.startToday)) {
+    notices.add("El paso corto es menor que el mínimo al dividir. Ajusta uno de los dos para poder partir el trabajo de hoy.");
+  }
   let changed = false;
   let latest = 0;
   for (const job of jobs) {

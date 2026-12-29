@@ -7,7 +7,7 @@ import type { Interval, PlanningSnapshot, Reservation, SourceCoverage } from "./
 import { taskPendingMinutes } from "./planning/availability.ts";
 import { MINUTE, overlaps, toSpan } from "./planning/intervals.ts";
 import { prepareReorganization, verifyReorganization } from "./planning/reorganize-command.ts";
-import { minutes, nextMinute, reorganizeOptions } from "./planning/reorganize-context.ts";
+import { hasReorganizationState, minutes, nextMinute, reorganizationClashes, reorganizeOptions } from "./planning/reorganize-context.ts";
 import { parseReorganizeCommand } from "./planning/reorganize-input.ts";
 import type { ReorganizeRequest, ReorganizationReceipt } from "./planning/reorganize-model.ts";
 import { initialReorganization, reorganizeToday } from "./planning/reorganize.ts";
@@ -154,6 +154,20 @@ test("solo divide con permiso por tarea, conserva el mínimo, deja el resto visi
   low.todayLimit = 10;
   low.breakMinutes = 0;
   assert.match(reorganizeToday(s, low, now).tasks[0].origins[0].reason!, /mínimo/);
+  low.stepMinutes = 5;
+  assert.match(reorganizeToday(s, low, now).warnings.join(" "), /paso corto es menor/);
+});
+
+test("ofrece el vencimiento civil de Hoy y respeta su zona aunque el límite sea mañana en la franja", () => {
+  const s = agenda([task("B", 20, { schedule: null, deadline: tuesday, deadlineZone: "America/New_York" })]);
+  const input = request(s, { startMode: "time", start: utc("19:30") });
+  assert.equal(input.tasks[0].taskId, "B");
+  s.preferences.windows = [{ weekday: 3, start: "03:40", end: "04:30" }];
+  const plan = reorganizeToday(s, input, now);
+  assert.deepEqual(plan.tasks[0].origins[0].destinations, [when("03:40", "04:00", wed)]);
+  s.preferences.windows[0].start = "03:41";
+  assert.equal(reorganizeToday(s, input, now).tasks[0].remaining, 20);
+  assert.equal(reorganizeOptions(s, new Date(utc("03:10", wed))).tasks[0].forToday, true);
 });
 
 test("plazo antes que prioridad, equilibrio según carga, desempate por hora e ID", () => {
@@ -270,6 +284,30 @@ test("eventos sin fin, día completo, conflicto de agenda y de publicación, tra
   assert.equal(s.items[1].schedule?.end, undefined);
   input.eventEnds[0].end = utc("08:59");
   assert.throws(() => reorganizeToday(s, input, now), /posterior/);
+});
+
+test("una cita sin fin o un conflicto posterior se señalan sin mover el plan ni reeditar la agenda", () => {
+  const mark = event("marca", when("09:00", "09:10"), { schedule: { ...date, precision: "instant", start: utc("09:00") } });
+  const s = agenda([task("A"), mark]);
+  assert.equal(hasReorganizationState({ ...s, reorganization: undefined }), false);
+  const cmd = command(s, request(s, { eventEnds: [{ itemId: mark.id, end: utc("09:20") }] }));
+  const saved = materialize(s, prepareReorganization(s, cmd, now, newId));
+  const rows = structuredClone(saved.reservations);
+  assert.equal(rows[0].start, utc("09:20"));
+  assert.equal(reorganizationClashes(saved).size, 0);
+  saved.items[1] = { ...mark, revision: 2 };
+  assert.deepEqual([...reorganizationClashes(saved)], [rows[0].id]);
+  saved.items[1] = { ...mark, revision: 2, busy: false };
+  assert.equal(reorganizationClashes(saved).size, 0);
+  saved.sources = [source()];
+  saved.items.push(event("remota", when("12:00", "13:00"), { sourceProvider: "google", sourceId: "s",
+    syncStatus: "conflict", conflictRemote: { title: "cambio", kind: "event", certainty: "confirmed",
+      externalEtag: null, externalUpdatedAt: null, schedule: range(when("09:35", "09:55")) } }));
+  assert.deepEqual([...reorganizationClashes(saved)], [rows[0].id]);
+  saved.sources[0].selected = false;
+  assert.equal(reorganizationClashes(saved).size, 0);
+  assert.deepEqual(saved.reservations, rows);
+  assert.equal(saved.items[1].schedule?.end, undefined);
 });
 
 test("solo se usa cobertura simultánea y verificada. Un error o actualización pendiente invalida todos sus huecos", () => {

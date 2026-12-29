@@ -359,6 +359,35 @@ test("IndexedDB de la demo en Chromium", { skip: !binary && "Indica TIMETUCK_TES
     assert.equal((await a.run("repo.snapshot()")).reservations.length, 1);
   });
 
+  await t.test("reorganizar · el reloj y los valores se comprueban después del último put, aún dentro de la transacción", async () => {
+    await a.run('seedPlan("ultimo-put")');
+    const before = await a.run("repo.snapshot()");
+    await a.run(`globalThis.atWrite = async mode => {
+      const plan = await arrange();
+      const put = IDBObjectStore.prototype.put;
+      IDBObjectStore.prototype.put = function(value, key) {
+        if (this.name === "state") {
+          if (mode === "clock") globalThis.now = "2026-03-31T09:00:00Z";
+          else {
+            value = structuredClone(value);
+            value.reservations[0].revision++;
+          }
+        }
+        return put.call(this, value, key);
+      };
+      try { return await attempt(() => repo.reorganize(plan)); }
+      finally {
+        IDBObjectStore.prototype.put = put;
+        globalThis.now = "2026-03-31T08:00:00Z";
+      }
+    }; void 0`);
+    for (const mode of ["clock", "revision"]) {
+      assert.equal((await a.run(`atWrite("${mode}")`)).code, "reorganization_changed");
+      assert.deepEqual(await b.run('repository("ultimo-put").snapshot()'), before);
+    }
+    assert.equal((await a.run("arrange().then(cmd => repo.reorganize(cmd))")).sequence, 1);
+  });
+
   await t.test("reorganizar · otra pestaña edita, se mueve el reloj o cambia una reserva antes de deshacer", async () => {
     const id = await a.run('seedPlan("conflicto")');
     await b.run('globalThis.repo = repository("conflicto")');
