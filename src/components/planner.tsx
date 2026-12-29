@@ -1,11 +1,12 @@
 "use client";
 import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
-import { AlignLeft, CalendarCheck, CalendarDays, CalendarRange, Check, ChevronDown, ChevronLeft, ChevronRight, Clock3, Code2, Database, Globe2, Info, Layers, ListChecks, Plus, RotateCcw, SlidersHorizontal, Sparkles, Trash2 } from "lucide-react";
+import { AlignLeft, CalendarCheck, CalendarDays, CalendarRange, Check, ChevronDown, ChevronLeft, ChevronRight, Clock3, Code2, Database, Globe2, Info, Layers, ListChecks, Plus, RotateCcw, Shuffle, SlidersHorizontal, Sparkles, Trash2 } from "lucide-react";
 import { DEFAULT_ZONE, ZONES, addDays, certaintyLabels, dayKey, formatDay, itemsForDay, itemsForWeek, moveToDay, validDay } from "@/lib/calendar-model";
 import type { CalendarItem, Certainty, Kind, Status } from "@/lib/calendar-model";
 import { demoAgenda } from "@/lib/storage";
 import { createPlanningContext } from "@/lib/planning/availability";
 import { toSpan } from "@/lib/planning/intervals";
+import { hasReorganizationState, reorganizationClashes } from "@/lib/planning/reorganize-context";
 import { AuthDialog, type AuthMode } from "./account";
 import { AgendaList, TaskProgress, isTimed } from "./agenda-list";
 import { CategoriesDialog, CategoryBalance } from "./categories";
@@ -18,6 +19,7 @@ import { MonthCalendar } from "./month-calendar";
 import { PlanningDialog } from "./planning-dialog";
 import { canvasReservation, overlaps, reservationKey } from "./planning-format";
 import { PreferencesDialog } from "./planning-preferences";
+import { ReorganizeDialog } from "./reorganize-dialog";
 import { PublicationConflictDialog, ReservationCard, ReservationDialog, taskTrackingTarget } from "./reservation-card";
 import { TaskEstimateDialog, TaskInbox } from "./task-inbox";
 import { ReportDialog, TrackingDialog, TrackingPanel, type TimeSelection } from "./tracking-panel";
@@ -29,6 +31,7 @@ import { refreshSession, signOut, useSession, type Session } from "./use-session
 type Dialog = "new" | "demo" | "clear" | "categories" | "connectors" | "dev" | AuthMode | null;
 type PlanningDialogState =
   | { kind: "search" | "replan"; taskId?: string }
+  | { kind: "reorganize"; result?: boolean }
   | { kind: "preferences" | "report" }
   | { kind: "reservation" | "conflict"; id: string }
   | { kind: "estimate"; task: CalendarItem }
@@ -48,6 +51,8 @@ function PlannerView({ session }: { session: Session }) {
   const client = useMemo(() => planningClient(session.generation, Boolean(session.user)), [session.generation, session.user]);
   const planning = usePlanning(client, session.generation, Boolean(session.user), session.status === "ready", agendaItems, connectors);
   const snapshot = planning.agenda.value;
+  const canReorganize = snapshot && hasReorganizationState(snapshot);
+  const lastPlan = canReorganize && snapshot.reorganization.last;
   const now = useClock();
   const [zone, setZone] = useState(DEFAULT_ZONE);
   const today = now === null ? "" : dayKey(now,zone);
@@ -100,9 +105,10 @@ function PlannerView({ session }: { session: Session }) {
     if (!snapshot || !day) return new Set<string>();
     const commitments = createPlanningContext({ ...snapshot, publications: [] },
       { day, timeZone: zone, windows: [] }, new Date(0), 1).commitments;
+    const newClashes = reorganizationClashes(snapshot);
     return new Set(reservations.filter(row => {
       const span = toSpan(row);
-      return commitments.some(busy => busy.start < span.end && span.start < busy.end)
+      return newClashes.has(row.id) || commitments.some(busy => busy.start < span.end && span.start < busy.end)
         || reservations.some(other => other.id !== row.id && overlaps(row, other))
         || snapshot.publications.some(publication => publication.reservationId !== row.id && publication.state === "conflict"
           && publication.conflictIntervals?.some(interval => overlaps(row, interval)));
@@ -227,8 +233,17 @@ function PlannerView({ session }: { session: Session }) {
         {session.status === "ready" && <div className="planning-toolbar" data-week-keep-open>
           <button className="secondary" disabled={!day || !planningReady} onClick={() => openPlanner({ kind: "search" })}>Buscar hueco</button>
           <button className="secondary" disabled={!day || !planningReady} onClick={() => openPlanner({ kind: "replan" })}>Replanificar</button>
+          <button className="secondary reorganize-trigger" disabled={!planningReady || !canReorganize || now === null}
+            onClick={() => openPlanner({ kind: "reorganize" })}><Shuffle />Reorganizar hoy</button>
           <button className="secondary" disabled={!planningReady} onClick={() => openPlanner({ kind: "preferences" })}>Franja habitual</button>
           <button className="secondary" disabled={!day} onClick={() => openPlanner({ kind: "report" })}>Radiografía semanal</button>
+        </div>}
+        {planningReady && !canReorganize && <p className="planning-warning" role="status">
+          Faltan datos para reorganizar hoy. <button className="text-btn" onClick={planning.refresh}>Actualizar la agenda</button></p>}
+        {planningReady && lastPlan && <div className="reorganize-last" data-week-keep-open>
+          <span>{lastPlan.action === "apply" ? "Última reorganización" : "Reorganización deshecha"} · {formatDay(dayKey(lastPlan.at, lastPlan.timeZone), { day: "numeric", month: "short" })}</span>
+          <button className="text-btn" onClick={() => openPlanner({ kind: "reorganize", result: true })}>
+            {lastPlan.action === "apply" ? "Ver cambios y deshacer" : "Ver resultado"}</button>
         </div>}
         {planning.agenda.error && <p className="error" role="alert">{planning.agenda.error} <button className="text-btn" onClick={planning.refresh}>Recargar planificación</button></p>}
         {planning.publications.error && <p className="error" role="alert">{planning.publications.error} <button className="text-btn" onClick={planning.refresh}>Recargar publicaciones</button></p>}
@@ -301,6 +316,10 @@ function PlannerView({ session }: { session: Session }) {
     {dialog === "dev" && session.user?.role === "developer" && <DevPanel selfId={session.user.id} close={() => setDialog(null)} />}
     {snapshot && plannerDialog?.kind === "preferences" && <PreferencesDialog preferences={snapshot.preferences} close={closePlanner}
       save={async value => { await client.preferences(value); await planning.refresh(); }} />}
+    {snapshot && now !== null && plannerDialog?.kind === "reorganize" && <ReorganizeDialog
+      {...{ snapshot, client, now, clashes }} initialResult={!!plannerDialog.result} close={closePlanner}
+      reload={planning.reload} readError={planning.agenda.error} estimate={task => setPlannerDialog({ kind: "estimate", task })}
+      locate={(instant, timeZone) => { resetFilters(); showPlanDay(instant, timeZone); closePlanner(); }} />}
     {plannerDialog?.kind === "estimate" && <TaskEstimateDialog task={plannerDialog.task} zone={zone} close={closePlanner} />}
     {plannerDialog?.kind === "tracking" && <TrackingDialog selection={plannerDialog.selection} measurements={planning.tracking.value}
       client={client} refresh={planning.refresh} close={closePlanner} />}

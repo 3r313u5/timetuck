@@ -26,7 +26,7 @@ export function TaskInbox({ snapshot, zone, edit, search, track }: {
     <ul className="inbox-list">{tasks.map(({ task, pending, reserved }) => <li key={task.id}>
       <strong>{task.title}</strong>
       <p className="hint">{deadlineText(task, zone)}</p>
-      <p>{pending === null ? "Por estimar · " + minutesText(reserved) + " reservados" : minutesText(pending) + " pendientes de " + minutesText(task.estimateMinutes!)}</p>
+      <p>{pending === null ? "Por estimar · " + minutesText(reserved) + " reservados" : "Por colocar · " + minutesText(pending) + " de " + minutesText(task.estimateMinutes!)}</p>
       <div className="planning-actions"><button className="text-btn" onClick={() => edit(task)}>{pending === null ? "Estimar" : "Editar tarea"}</button>
         <button className="text-btn" disabled={pending !== null && pending < 1} onClick={() => search(task.id)}>Buscar hueco</button>
         <button className="text-btn" onClick={() => track(task)}>Tiempo</button></div>

@@ -2,8 +2,13 @@ import { dayKey, validDay, validZone } from "../calendar-model.ts";
 import type { CalendarItem } from "../calendar-model.ts";
 import { DEFAULT_CATEGORIES } from "../categories.ts";
 import { planningAvailability, taskDeadline } from "../planning/index.ts";
+import { checkReorganizationTime, prepareReorganization, verifyReorganization } from "../planning/reorganize-command.ts";
+import { localIdentity, measurementGuards } from "../planning/reorganize-context.ts";
+import { parseReorganizeCommand } from "../planning/reorganize-input.ts";
+import { changedPlan, ReorganizationError } from "../planning/reorganize-model.ts";
+import type { ReorganizeCommand, ReorganizationReceipt } from "../planning/reorganize-model.ts";
 import type {
-  ConfirmRequest, ConfirmResult, Measurement, PlanningPreferences, ReplanRequest, Reservation, SearchRequest,
+  ConfirmRequest, ConfirmResult, Measurement, PlanningPreferences, PlanningSnapshot, ReplanRequest, Reservation, SearchRequest,
   TrackingCommand,
 } from "../planning-model.ts";
 import { assertCalendarItems } from "../storage.ts";
@@ -28,10 +33,26 @@ type Options = {
 const categories = new Set(DEFAULT_CATEGORIES.map(category => category.id));
 const hasCategory = (id: string | null) => id === null || categories.has(id);
 const newId = () => crypto.randomUUID();
+const REORGANIZE_KIND = "planning-reorganize";
 const validInstant = (value: string) => /^\d{4}-\d{2}-\d{2}T(?:[01]\d|2[0-3]):[0-5]\d(?::[0-5]\d(?:\.\d{1,3})?)?(?:Z|[+-](?:[01]\d|2[0-3]):[0-5]\d)$/.test(value)
   && validDay(value.slice(0, 10)) && Number.isFinite(Date.parse(value));
 
 function missing() { return new DemoError("El elemento no existe.", 404, "not_found"); }
+
+async function completeSnapshot(state: DemoState, tx: DemoTransaction): Promise<PlanningSnapshot> {
+  const snapshot = project(state);
+  const lastId = state.lastReorganizationId;
+  const last = lastId ? (await tx.get<Receipt<ReorganizationReceipt>>("receipts", [REORGANIZE_KIND, lastId]))?.value : null;
+  if (lastId && last?.commandId !== lastId) return snapshot;
+  const deletedIds = new Set(last?.action === "apply"
+    ? last.changes.filter(change => change.after.deletedAt).map(change => change.after.id) : []);
+  snapshot.reorganization = {
+    localItemIds: state.items.filter(item => item.kind === "task" && localIdentity(item)).map(item => item.id).sort(),
+    measurements: measurementGuards(state.measurements), last: last ?? null,
+    deleted: state.reservations.filter(row => row.deletedAt && deletedIds.has(row.id)),
+  };
+  return snapshot;
+}
 
 function replaceItems(state: DemoState, items: CalendarItem[]) {
   assertCalendarItems(items);
@@ -166,7 +187,36 @@ export class DemoRepository implements CalendarRepository {
     const replacement = structuredClone(items);
     return this.write(state => replaceItems(state, replacement), replacement);
   }
-  snapshot() { return this.db.read(project); }
+  snapshot() { return this.db.read(completeSnapshot); }
+
+  async reorganize(command: ReorganizeCommand): Promise<ReorganizationReceipt> {
+    try {
+      const input = parseReorganizeCommand(structuredClone(command));
+      return await this.command(REORGANIZE_KIND, input, async (state, tx) => {
+        const snapshot = await completeSnapshot(state, tx);
+        const receipt = prepareReorganization(snapshot, input, this.clock(), newId);
+        const rows = new Map(state.reservations.map(row => [row.id, row]));
+        for (const { before, after } of receipt.changes) {
+          if (rows.has(after.id) !== !!before) changedPlan();
+          rows.set(after.id, after);
+        }
+        state.reservations = [...rows.values()];
+        state.lastReorganizationId = receipt.commandId;
+        tx.verifyState = async stored => {
+          const effective = await completeSnapshot(stored, tx);
+          if (canonical(effective.reorganization?.last) !== canonical(receipt)) changedPlan();
+          verifyReorganization(effective, receipt, stored.reservations.filter(row => !!row.deletedAt));
+          checkReorganizationTime(receipt, this.clock(), snapshot, input);
+        };
+        return receipt;
+      });
+    } catch (error) {
+      if (error instanceof ReorganizationError) {
+        throw new DemoError(error.message, error.status, error.status === 409 ? "reorganization_changed" : "invalid_planning");
+      }
+      throw error;
+    }
+  }
 
   async setPreferences(preferences: PlanningPreferences) {
     const next = structuredClone(preferences);

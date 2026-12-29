@@ -26,6 +26,7 @@
     "Fases 3–4: asistente visual con voz multimodal (cápsula HUD, bloques fantasma, confirmación en 1 clic)."
   ],
   "highlights": [
+    "«Reorganizar hoy» en cuenta y demo reparte el trabajo hasta el domingo según la hora de inicio, la energía indicada y la prioridad elegida. Permite revisar los minutos por colocar y deshacer el último plan si sigue siendo seguro. Esta acción no publica en Google Calendar ni mueve reservas vinculadas.",
     "Lienzo semanal de lunes a domingo con marcas de actividad, navegación por teclado, adaptación a móvil y movimiento reducido.",
     "Sesiones validadas contra PostgreSQL sin caché de sesión, cifrado AES-256-GCM de tokens OAuth y protección multipestaña X-TimeTuck-User.",
     "Batería automatizada con node:test, PGlite e ioredis cubriendo zonas IANA/DST, aislamiento entre cuentas y sincronización/conflictos de Google Calendar.",

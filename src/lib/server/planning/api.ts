@@ -42,6 +42,10 @@ export const planningConfirm: Handler = async (ctx, request) => {
   const { id } = await requireUser(ctx, request);
   return json(await service.confirm(ctx, id, confirmInput(await readJson(request))));
 };
+export const planningReorganize: Handler = async (ctx, request) => {
+  const { id } = await requireUser(ctx, request);
+  return json(await service.reorganize(ctx, id, await readJson(request)));
+};
 export const editPlanningReservation: Handler = async (ctx, request, params) => {
   const { id } = await requireUser(ctx, request);
   return json(await service.editReservation(ctx, id, reservationId(params.id), editInput(await readJson(request))));

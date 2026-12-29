@@ -36,6 +36,35 @@ const init = `(async () => {
   };
 })()`;
 
+const initReorganize = `(async () => {
+  const { initialReorganization, reorganizeToday } = await import("/lib/planning/reorganize.ts");
+  const { reorganizeOptions } = await import("/lib/planning/reorganize-context.ts");
+  const { defaultPlanningPreferences } = await import("/lib/planning-model.ts");
+  globalThis.now = "2026-03-31T08:00:00Z";
+  globalThis.seedPlan = async name => {
+    globalThis.repo = repository(name);
+    const schedule = { start: "2026-03-31", precision: "day", timeZone: "UTC", endExclusive: false };
+    await repo.replace([{ ...task("A", 20), schedule }, { ...task("B", 20), schedule },
+      { ...task("copia", 20), schedule, sourceProvider: "local", externalId: "remota" }]);
+    await repo.setPreferences(defaultPlanningPreferences("UTC"));
+    const req = { ...request, taskId: "A", day: schedule.start, durationMinutes: 20, minimumMinutes: 10,
+      windows: [{ weekday: 2, start: "11:00", end: "11:20" }] };
+    const offered = await repo.search(req);
+    return (await repo.confirm(confirm("origen", offered, { request: req }))).rows[0].reservationId;
+  };
+  globalThis.arrange = async (configure = null) => {
+    const state = await repo.snapshot();
+    const clock = new Date(now);
+    const request = initialReorganization(reorganizeOptions(state, clock), clock);
+    request.energy = "low";
+    request.breakMinutes = 5;
+    for (const task of request.tasks) task.split = task.startToday = true;
+    configure?.(request);
+    return { action: "apply", commandId: "aplicar", request, proposal: reorganizeToday(state, request, clock) };
+  };
+  globalThis.inverse = { action: "undo", operationId: "aplicar", commandId: "deshacer" };
+})()`;
+
 test("IndexedDB de la demo en Chromium", { skip: !binary && "Indica TIMETUCK_TEST_CHROMIUM", timeout: 45_000 }, async t => {
   const browser = await browserFixture(binary);
   t.after(() => browser.close());
@@ -255,5 +284,144 @@ test("IndexedDB de la demo en Chromium", { skip: !binary && "Indica TIMETUCK_TES
     assert.deepEqual(data.report.categories, [{ categoryId: "profesional", reservedMinutes: 0, trackedMinutes: 150 }]);
     assert.deepEqual(data.suggestion, { minutes: 30, samples: 3 });
     assert.ok(data.measurements.every(row => row.reservationId === null && row.taskId === null));
+  });
+
+  await Promise.all([a.run(initReorganize), b.run(initReorganize)]);
+  await t.test("reorganizar en dos pestañas · previa sin escrituras, división, pausa, recibos e inversa tras recargar", async () => {
+    const origin = await a.run('seedPlan("organizar")');
+    await b.run('globalThis.repo = repository("organizar")');
+    const { cmd, writes } = await a.run(`(async () => {
+      const put = IDBObjectStore.prototype.put;
+      const writes = [];
+      IDBObjectStore.prototype.put = function(...args) { writes.push(this.name); return put.apply(this, args); };
+      try {
+        await arrange(input => { input.priorityId = "B"; });
+        return { cmd: await arrange(), writes };
+      } finally { IDBObjectStore.prototype.put = put; }
+    })()`);
+    assert.deepEqual(writes, []);
+    assert.deepEqual(cmd.request.tasks.map(row => row.taskId), ["A", "B"]);
+    assert.deepEqual(cmd.proposal.days.map(row => row.minutes), [20, 10, 10, 0, 0, 0]);
+    assert.equal(cmd.proposal.pause.start, "2026-03-31T09:20:00.000Z");
+    const [one, two] = await Promise.all([
+      a.run(`attempt(() => repo.reorganize(${JSON.stringify(cmd)}))`),
+      b.run(`attempt(() => repo.reorganize(${JSON.stringify({ ...cmd, commandId: "competidora" })}))`),
+    ]);
+    assert.deepEqual([one.action ?? one.code, two.action ?? two.code].sort(), ["apply", "reorganization_changed"]);
+    const saved = one.action ? one : two;
+    cmd.commandId = saved.commandId;
+    const inverse = { action: "undo", operationId: saved.commandId, commandId: "inversa" };
+    await a.reload();
+    await a.run(init);
+    await a.run(initReorganize);
+    await a.run('globalThis.repo = repository("organizar")');
+    const state = await a.run("repo.snapshot()");
+    assert.deepEqual(state.reorganization.last, saved);
+    assert.equal(state.reservations.length, 5);
+    assert.equal(state.reservations.find(row => row.id === origin).revision, 2);
+    assert.equal(state.reservations.find(row => row.fixed).taskId, null);
+    assert.deepEqual(saved.balances.map(row => row.after), [0, 0]);
+    assert.deepEqual(await a.run(`repo.reorganize(${JSON.stringify(cmd)})`), saved);
+    const different = { ...cmd, request: { ...cmd.request, minimumMinutes: 5 } };
+    assert.equal((await a.run(`attempt(() => repo.reorganize(${JSON.stringify(different)}))`)).code, "command_conflict");
+    const restored = await b.run(`repo.reorganize(${JSON.stringify(inverse)})`);
+    assert.deepEqual(await a.run(`repo.reorganize(${JSON.stringify(inverse)})`), restored);
+    assert.equal(restored.sequence, 2);
+    assert.deepEqual(await b.run(`repo.reorganize(${JSON.stringify(cmd)})`), saved);
+    const current = await a.run("repo.snapshot()");
+    assert.deepEqual(current.reorganization.last, restored);
+    assert.deepEqual(current.reservations.map(row => [row.id, row.revision, row.start]), [[origin, 3, "2026-03-31T11:00:00.000Z"]]);
+    assert.deepEqual(current.items, state.items);
+    assert.equal((await a.run(`attempt(() => repo.reorganize({ ...${JSON.stringify(inverse)}, commandId: "otra" }))`)).code, "reorganization_changed");
+  });
+
+  await t.test("reorganizar · cuota al guardar el estado revierte también recibo, pausa e inversa", async () => {
+    await a.run('seedPlan("sin-espacio")');
+    const before = await a.run("repo.snapshot()");
+    await a.run(`globalThis.quota = async cmd => {
+      const put = IDBObjectStore.prototype.put;
+      IDBObjectStore.prototype.put = function(...args) {
+        if (this.name === "state") throw new DOMException("Sin espacio", "QuotaExceededError");
+        return put.apply(this, args);
+      };
+      try { return await attempt(() => repo.reorganize(cmd)); }
+      finally { IDBObjectStore.prototype.put = put; }
+    }; void 0`);
+    await a.run("arrange().then(cmd => { globalThis.plan = cmd; })");
+    assert.equal((await a.run("quota(plan)")).code, "storage_quota");
+    assert.deepEqual(await b.run('repository("sin-espacio").snapshot()'), before);
+    await a.run("repo.reorganize(plan)");
+    const applied = await b.run('repository("sin-espacio").snapshot()');
+    assert.equal(applied.reservations.length, 5);
+    assert.equal((await a.run("quota(inverse)")).code, "storage_quota");
+    assert.deepEqual(await a.run("repo.snapshot()"), applied);
+    await a.run("repo.reorganize(inverse)");
+    assert.equal((await a.run("repo.snapshot()")).reservations.length, 1);
+  });
+
+  await t.test("reorganizar · el reloj y los valores se comprueban después del último put, aún dentro de la transacción", async () => {
+    await a.run('seedPlan("ultimo-put")');
+    const before = await a.run("repo.snapshot()");
+    await a.run(`globalThis.atWrite = async mode => {
+      const plan = await arrange();
+      const put = IDBObjectStore.prototype.put;
+      IDBObjectStore.prototype.put = function(value, key) {
+        if (this.name === "state") {
+          if (mode === "clock") globalThis.now = "2026-03-31T09:00:00Z";
+          else {
+            value = structuredClone(value);
+            value.reservations[0].revision++;
+          }
+        }
+        return put.call(this, value, key);
+      };
+      try { return await attempt(() => repo.reorganize(plan)); }
+      finally {
+        IDBObjectStore.prototype.put = put;
+        globalThis.now = "2026-03-31T08:00:00Z";
+      }
+    }; void 0`);
+    for (const mode of ["clock", "revision"]) {
+      assert.equal((await a.run(`atWrite("${mode}")`)).code, "reorganization_changed");
+      assert.deepEqual(await b.run('repository("ultimo-put").snapshot()'), before);
+    }
+    assert.equal((await a.run("arrange().then(cmd => repo.reorganize(cmd))")).sequence, 1);
+  });
+
+  await t.test("reorganizar · otra pestaña edita, se mueve el reloj o cambia una reserva antes de deshacer", async () => {
+    const id = await a.run('seedPlan("conflicto")');
+    await b.run('globalThis.repo = repository("conflicto")');
+    await a.run("arrange().then(cmd => { globalThis.plan = cmd; })");
+    await b.run(`repo.update(items => [...items, event("ocupada", "2026-03-31T09:10:00", "2026-03-31T09:40:00")])`);
+    assert.equal((await a.run("attempt(() => repo.reorganize(plan))")).code, "reorganization_changed");
+    assert.equal((await a.run("repo.snapshot()")).reservations.length, 1);
+    await a.run("arrange().then(cmd => { globalThis.plan = cmd; })");
+    await a.run('globalThis.now = "2026-03-31T09:05:00Z"');
+    assert.equal((await a.run("attempt(() => repo.reorganize(plan))")).code, "reorganization_changed");
+    await a.run('globalThis.now = "2026-03-31T08:05:00Z"');
+    await a.run("repo.reorganize(plan)");
+    await b.run(`repo.updateReservation("${id}", { revision: 2, title: "Cambio posterior" })`);
+    const edited = await a.run("repo.snapshot()");
+    assert.equal(edited.reorganization.last.changes.find(row => row.after.id === id).after.title, "A");
+    assert.equal((await a.run("attempt(() => repo.reorganize(inverse))")).code, "reorganization_changed");
+    assert.deepEqual(await b.run("repo.snapshot()"), edited);
+  });
+
+  await t.test("reorganizar · declarar una pasada, dejarla sin hora y recuperar su identidad", async () => {
+    const id = await a.run('seedPlan("declarar")');
+    await a.run('globalThis.now = "2026-03-31T20:00:00Z"');
+    await a.run(`repo.update(items => items.map(item => ({ ...item, deadline: "2026-03-31", deadlineZone: "UTC" })))`);
+    const saved = await a.run(`(async () => {
+      const draft = await arrange(input => {
+        input.tasks = [{ taskId: "A", includePending: false, split: false, startToday: false,
+          origins: [{ reservationId: "${id}", unstarted: true, allowUnscheduled: true }] }];
+      });
+      return repo.reorganize(draft);
+    })()`);
+    assert.deepEqual(saved.balances.map(row => [row.before, row.after]), [[0, 20]]);
+    assert.equal((await b.run('repository("declarar").snapshot()')).reorganization.deleted[0].id, id);
+    await a.run("repo.reorganize(inverse)");
+    const restored = await b.run('repository("declarar").snapshot()');
+    assert.deepEqual(restored.reservations.map(row => [row.id, row.revision]), [[id, 3]]);
   });
 });

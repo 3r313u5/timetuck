@@ -23,9 +23,9 @@ export async function readReservation(tx: SqlExecutor, userId: string, id: strin
 }
 
 export async function insertReservation(tx: SqlExecutor, userId: string, reservation: Reservation) {
-  const { id, taskId, title, categoryId, start, end, timeZone } = reservation;
-  const [row] = await tx.query<ReservationRow>(`INSERT INTO reservations(user_id,id,task_id,title,category_id,starts_at,ends_at,time_zone)
-    VALUES ($1,$2,$3,$4,$5,$6,$7,$8) RETURNING ${columns}`, [userId, id, taskId, title, categoryId, start, end, timeZone]);
+  const { id, taskId, title, categoryId, start, end, timeZone, fixed } = reservation;
+  const [row] = await tx.query<ReservationRow>(`INSERT INTO reservations(user_id,id,task_id,title,category_id,starts_at,ends_at,time_zone,fixed)
+    VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9) RETURNING ${columns}`, [userId, id, taskId, title, categoryId, start, end, timeZone, fixed]);
   return mapReservation(row);
 }
 
@@ -40,5 +40,13 @@ export async function writeReservation(tx: SqlExecutor, userId: string, reservat
 export async function readReservations(tx: SqlExecutor, userId: string): Promise<Reservation[]> {
   const rows = await tx.query<ReservationRow>(
     `SELECT ${columns} FROM reservations WHERE user_id=$1 AND deleted_at IS NULL ORDER BY starts_at,id`, [userId]);
+  return rows.map(mapReservation);
+}
+
+export async function readDeletedReservations(tx: SqlExecutor, userId: string, ids: string[]): Promise<Reservation[]> {
+  if (!ids.length) return [];
+  const rows = await tx.query<ReservationRow>(
+    `SELECT ${columns} FROM reservations WHERE user_id=$1 AND id=ANY($2::text[]) AND deleted_at IS NOT NULL ORDER BY id`,
+    [userId, ids]);
   return rows.map(mapReservation);
 }
