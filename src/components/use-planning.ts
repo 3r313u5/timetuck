@@ -1,6 +1,7 @@
 "use client";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { getDemoRepository } from "@/lib/demo";
+import type { ReorganizeCommand, ReorganizationReceipt } from "@/lib/planning/reorganize-model";
 import type { GooglePublicationView, PublishGoogleReservation, ResolveGooglePublication } from "@/lib/connectors";
 import { planningRoutes, type ConfirmRequest, type ConfirmResult, type DurationSuggestion, type Measurement,
   type Interval, type PlanningPreferences, type PlanningSnapshot, type PlanProposal, type PublicationView, type ReplanRequest, type Reservation,
@@ -42,6 +43,8 @@ export function planningClient(generation: number, remote: boolean) {
       : call(() => api<PlanProposal>(planningRoutes.search, { body: request }), repo => repo.search(request)),
     confirm: (body: ConfirmRequest) => call(
       () => api<ConfirmResult>(planningRoutes.confirm, { body }), repo => repo.confirm(body)),
+    reorganize: (body: ReorganizeCommand) => call(
+      () => api<ReorganizationReceipt>(planningRoutes.reorganize, { body }), repo => repo.reorganize(body)),
     update: (id: string, body: ReservationEdit) => call(
       () => api(reservationPath(id), { method: "PATCH", body }),
       repo => repo.updateReservation(id, { revision: body.revision, fixed: body.fixed, title: body.title,
@@ -73,24 +76,37 @@ export function usePlanning(client: PlanningClient, generation: number, remote: 
   const [tracking, setTracking] = useState<Read<Measurement[]>>({ value: null, error: "" });
   const [publications, setPublications] = useState<Read<GooglePublicationView[]>>({ value: null, error: "" });
   const serial = useRef(0);
+  const latest = useRef<Promise<PlanningSnapshot | null> | null>(null);
 
-  const refresh = useCallback(async () => {
-    if (!enabled) return;
+  const reload = useCallback(async () => {
+    if (!enabled) return null;
     const token = ++serial.current;
     const current = () => token === serial.current && generation === getSession().generation;
     async function read<T>(request: Promise<T>, publish: (state: Read<T> | ((last: Read<T>) => Read<T>)) => void) {
       try {
         const value = await request;
-        if (current()) publish({ value, error: "" });
+        if (current()) {
+          publish({ value, error: "" });
+          return value;
+        }
       } catch (reason) {
         if (current()) publish(last => ({ ...last, error: errorText(reason) }));
       }
+      return null;
     }
-    await Promise.all([
+    // El aviso de IndexedDB y el refresco de agenda pueden adelantar a la
+    // lectura tras confirmar. En ese caso devolver la lectura que se publica.
+    const reading: Promise<PlanningSnapshot | null> = Promise.all([
       read(client.snapshot(), setAgenda), read(client.measurements().then(r => r.measurements), setTracking),
       read(client.publications().then(r => r.publications), setPublications),
-    ]);
+    ]).then(([state]) => {
+      if (current()) return state;
+      return generation === getSession().generation && latest.current !== reading ? latest.current : null;
+    });
+    latest.current = reading;
+    return reading;
   }, [client, enabled, generation]);
+  const refresh = useCallback(async () => { await reload(); }, [reload]);
 
   useEffect(() => {
     void refresh();
@@ -99,11 +115,15 @@ export function usePlanning(client: PlanningClient, generation: number, remote: 
 
   useEffect(() => {
     if (!enabled) return;
+    function visible() { if (document.visibilityState === "visible") void refresh(); }
     if (!remote) {
-      try { return getDemoRepository().subscribe(() => { void refresh(); }); }
+      try {
+        const unsubscribe = getDemoRepository().subscribe(() => { void refresh(); });
+        window.addEventListener("focus", visible);
+        return () => { unsubscribe(); window.removeEventListener("focus", visible); };
+      }
       catch { return; } // La lectura ya publica el error de almacenamiento.
     }
-    function visible() { if (document.visibilityState === "visible") void refresh(); }
     window.addEventListener("focus", visible);
     window.addEventListener("online", visible);
     window.addEventListener("pageshow", visible);
@@ -115,7 +135,7 @@ export function usePlanning(client: PlanningClient, generation: number, remote: 
       document.removeEventListener("visibilitychange", visible);
     };
   }, [enabled, refresh, remote]);
-  return { agenda, tracking, publications, refresh };
+  return { agenda, tracking, publications, refresh, reload };
 }
 
 // Una repetición con el mismo contenido recupera el recibo si la respuesta anterior se perdió.

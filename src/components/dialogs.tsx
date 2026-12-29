@@ -1,12 +1,25 @@
 "use client";
-import { useEffect, useRef, useState, type FormEvent, type ReactNode } from "react";
+import { useEffect, useRef, useState, type FormEvent, type KeyboardEvent, type ReactNode } from "react";
 import { CalendarDays, CheckSquare, Plus, X } from "lucide-react";
 import { ZONES, certaintyLabels, validDay, wallTimeInstant } from "@/lib/calendar-model";
 import type { CalendarItem, Certainty, Kind } from "@/lib/calendar-model";
 import type { LifeCategory } from "@/lib/categories";
 import { errorText } from "./use-agenda";
 
-export function Modal({ title, children, close, wide }: { title: string; children: ReactNode; close: () => void; wide?: boolean }) {
+function cycleTab(event: KeyboardEvent<HTMLDialogElement>) {
+  if (event.key !== "Tab" || event.altKey || event.ctrlKey || event.metaKey) return;
+  const controls = [...event.currentTarget.querySelectorAll<HTMLElement>("button,input,select,textarea,summary,a[href],[tabindex]")]
+    .filter(node => node.tabIndex >= 0 && !node.matches(":disabled") && node.getClientRects().length);
+  const first = controls[0], last = controls.at(-1);
+  if (first && last && event.target === (event.shiftKey ? first : last)) {
+    event.preventDefault();
+    (event.shiftKey ? last : first).focus();
+  }
+}
+
+export function Modal({ title, children, close, wide, cycleFocus }: {
+  title: string; children: ReactNode; close: () => void; wide?: boolean; cycleFocus?: boolean;
+}) {
   const ref = useRef<HTMLDialogElement>(null);
   useEffect(() => {
     const dialog = ref.current!;
@@ -15,6 +28,7 @@ export function Modal({ title, children, close, wide }: { title: string; childre
     return () => { dialog.close(); if (trigger instanceof HTMLElement && trigger.isConnected) trigger.focus(); };
   }, []);
   return <dialog ref={ref} className={wide ? "roomy" : undefined} aria-labelledby="modal-title" onCancel={e => { e.preventDefault(); close(); }}
+    onKeyDown={cycleFocus ? cycleTab : undefined}
     onClick={e => { if (e.target === e.currentTarget) close(); }}>
     <div className="dialog-inner"><div className="dialog-head"><h2 id="modal-title">{title}</h2>
       <button className="icon-btn" onClick={close} aria-label="Cerrar"><X /></button></div>{children}</div>
