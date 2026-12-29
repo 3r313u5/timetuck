@@ -3,6 +3,7 @@ import type { CalendarItem } from "../calendar-model.ts";
 import { defaultPlanningPreferences } from "../planning-model.ts";
 import type { Measurement, PlanningPreferences, Reservation } from "../planning-model.ts";
 import { assertCalendarItems, decodeLegacyAgenda, demoAgenda, STORAGE_KEY } from "../storage.ts";
+export { canonical } from "../planning/reorganize-input.ts";
 
 export const DEMO_DATABASE_NAME = "timetuck.demo";
 const VERSION = 1;
@@ -17,6 +18,7 @@ export interface DemoState {
   preferences: PlanningPreferences;
   measurements: Measurement[];
   nextItemRevision: number;
+  lastReorganizationId?: string;
 }
 
 export class DemoError extends Error {
@@ -42,12 +44,6 @@ function storageError(cause: unknown) {
   }
   return new DemoError("No se pudo acceder al almacenamiento de la demo. Revisa los permisos y el espacio del navegador.",
     503, "storage_unavailable", cause);
-}
-
-export function canonical(value: unknown): string {
-  return JSON.stringify(value, (_key, item) => item && typeof item === "object" && !Array.isArray(item)
-    ? Object.fromEntries(Object.keys(item).sort().map(key => [key, item[key]]))
-    : item);
 }
 
 function request<T>(operation: () => IDBRequest<T>): Promise<T> {
@@ -207,9 +203,14 @@ export class DemoDatabase {
     return state;
   }
 
-  async read<T>(work: (state: DemoState) => T): Promise<T> {
-    const state = await this.run("readonly", tx => tx.get<DemoState>("state", AGENDA));
-    return work(state === undefined ? await this.run("readwrite", tx => this.initialize(tx)) : storedState(state));
+  async read<T>(work: (state: DemoState, tx: DemoTransaction) => T | Promise<T>): Promise<T> {
+    // El puntero y el recibo de una reorganización deben pertenecer al mismo commit.
+    const result = await this.run("readonly", async tx => {
+      const state = await tx.get<DemoState>("state", AGENDA);
+      return state === undefined ? null : { value: await work(storedState(state), tx) };
+    });
+    if (result) return result.value;
+    return this.run("readwrite", async tx => work(await this.initialize(tx), tx));
   }
 
   write<T>(work: (state: DemoState, tx: DemoTransaction) => Promise<{ value: T; changed: boolean }>,

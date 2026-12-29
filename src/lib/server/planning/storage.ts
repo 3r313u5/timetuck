@@ -1,13 +1,31 @@
 import { DEFAULT_ZONE, validZone } from "../../calendar-model.ts";
 import { defaultPlanningPreferences } from "../../planning-model.ts";
 import type { PlanningPreferences, PlanningSnapshot, PublicationView, SourceCoverage } from "../../planning-model.ts";
+import { measurementGuards } from "../../planning/reorganize-context.ts";
+import type { ReorganizationReceipt, ReorganizationState } from "../../planning/reorganize-model.ts";
 import { isoTime } from "../auth.ts";
 import type { SqlExecutor } from "../db.ts";
 import { HttpError } from "../http.ts";
 import { readAgendaItems } from "../repositories.ts";
-import { readReservations } from "./reservation-storage.ts";
+import { readMeasurements } from "../tracking/store.ts";
+import { readDeletedReservations, readReservations } from "./reservation-storage.ts";
 
 export type ReadPublications = (tx: SqlExecutor, userId: string) => Promise<PublicationView[]>;
+// Aplicación e inversa comparten espacio de idempotencia y una sola secuencia por cuenta.
+export const REORGANIZE_KIND = "planning-reorganize";
+
+export async function readReorganizationState(tx: SqlExecutor, userId: string): Promise<ReorganizationState> {
+  const local = await tx.query<{ id: string }>(`SELECT id FROM agenda_items WHERE user_id=$1 AND kind='task'
+    AND source_provider='local' AND source_id IS NULL AND external_id IS NULL ORDER BY id`, [userId]);
+  const measurements = measurementGuards(await readMeasurements(tx, userId));
+  const [row] = await tx.query<{ result: ReorganizationReceipt }>(`SELECT result FROM command_receipts
+    WHERE user_id=$1 AND kind=$2 ORDER BY (result->>'sequence')::bigint DESC LIMIT 1`, [userId, REORGANIZE_KIND]);
+  const last = row?.result ?? null;
+  const ids = last?.action === "apply" ? last.changes.filter(change => change.after.deletedAt).map(change => change.after.id) : [];
+  const deleted = await readDeletedReservations(tx, userId, ids);
+  return { localItemIds: local.map(item => item.id), measurements, last, deleted };
+}
+
 export async function readPreferences(tx: SqlExecutor, userId: string): Promise<PlanningPreferences> {
   const [row] = await tx.query<{ time_zone: string; windows: PlanningPreferences["windows"]; default_zone: string }>(
     `SELECT p.time_zone,p.windows,u.default_zone FROM users u

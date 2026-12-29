@@ -4,6 +4,9 @@ import type { ConfirmRequest, PlanningPreferences, ReplanRequest, SearchRequest 
 import { replanPlanning, searchPlanning, taskPendingMinutes } from "../../planning/index.ts";
 import { createPlanningContext } from "../../planning/availability.ts";
 import { length, overlaps, toSpan } from "../../planning/intervals.ts";
+import { checkReorganizationTime, prepareReorganization, verifyReorganization } from "../../planning/reorganize-command.ts";
+import { parseReorganizeCommand } from "../../planning/reorganize-input.ts";
+import { ReorganizationError } from "../../planning/reorganize-model.ts";
 import { withAccountTransaction, withCommandReceipt } from "../account-transaction.ts";
 import type { AppContext } from "../context.ts";
 import type { SqlExecutor } from "../db.ts";
@@ -15,8 +18,8 @@ import {
 import { invalidPlanning } from "./input.ts";
 import type { EditReservation } from "./input.ts";
 import { assertPreview, signPreview } from "./preview-proof.ts";
-import { insertReservation, readReservation, reservationNotFound, writeReservation } from "./reservation-storage.ts";
-import { assertCategory, readPlanningSnapshot, readPreferences } from "./storage.ts";
+import { insertReservation, readDeletedReservations, readReservation, reservationNotFound, writeReservation } from "./reservation-storage.ts";
+import { assertCategory, readPlanningSnapshot, readPreferences, readReorganizationState, REORGANIZE_KIND } from "./storage.ts";
 import type { ReadPublications } from "./storage.ts";
 
 type Dependencies = { readPublications: ReadPublications; enqueueReservation: EnqueueReservation };
@@ -34,6 +37,37 @@ function withPlanningRead<T>(ctx: AppContext, userId: string, work: (tx: SqlExec
 
 export function createPlanningService({ readPublications, enqueueReservation }: Dependencies) {
   const snapshot = (tx: SqlExecutor, userId: string) => readPlanningSnapshot(tx, userId, readPublications);
+  async function completeSnapshot(tx: SqlExecutor, userId: string) {
+    const state = await snapshot(tx, userId);
+    return { ...state, reorganization: await readReorganizationState(tx, userId) };
+  }
+
+  async function reorganize(ctx: AppContext, userId: string, value: unknown) {
+    try {
+      const command = parseReorganizeCommand(value);
+      return await withAccountTransaction(ctx, userId, tx =>
+        withCommandReceipt(tx, userId, REORGANIZE_KIND, command.commandId, command, async () => {
+          const current = await completeSnapshot(tx, userId);
+          const receipt = prepareReorganization(current, command, ctx.now(), randomUUID);
+          const deletedIds: string[] = [];
+          for (const { before, after } of receipt.changes) {
+            if (before) await writeReservation(tx, userId, after);
+            else await insertReservation(tx, userId, after);
+            if (after.deletedAt) deletedIds.push(after.id);
+          }
+          const stored = await snapshot(tx, userId);
+          verifyReorganization(stored, receipt, await readDeletedReservations(tx, userId, deletedIds));
+          checkReorganizationTime(receipt, ctx.now());
+          return receipt;
+        }));
+    } catch (error) {
+      if (error instanceof ReorganizationError) {
+        throw new HttpError(error.status, error.message, error.status === 409 ? "reorganization_changed" : "invalid_planning");
+      }
+      throw error;
+    }
+  }
+
   function preview(ctx: AppContext, userId: string, request: SearchRequest | ReplanRequest) {
     return withPlanningRead(ctx, userId, async tx => {
       const state = await snapshot(tx, userId);
@@ -137,7 +171,8 @@ export function createPlanningService({ readPublications, enqueueReservation }: 
   }
 
   return {
-    snapshot: (ctx: AppContext, userId: string) => withPlanningRead(ctx, userId, tx => snapshot(tx, userId)),
+    snapshot: (ctx: AppContext, userId: string) => withPlanningRead(ctx, userId, tx => completeSnapshot(tx, userId)),
+    reorganize,
     preferences: (ctx: AppContext, userId: string) => readPreferences(ctx.db, userId),
     setPreferences: (ctx: AppContext, userId: string, preferences: PlanningPreferences) =>
       withAccountTransaction(ctx, userId, async tx => {

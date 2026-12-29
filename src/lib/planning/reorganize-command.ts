@@ -12,7 +12,8 @@ import { reorganizeToday, sameDestination } from "./reorganize.ts";
 const same = (left: unknown, right: unknown) => canonical(left) === canonical(right);
 const byChange = (a: ReservationChange, b: ReservationChange) => byId(a.after, b.after);
 const taskGuard = ({ id, revision, title, estimateMinutes, categoryId, schedule, deadline, deadlineZone }: CalendarItem) =>
-  ({ id, revision, title, estimateMinutes, categoryId, schedule, deadline, deadlineZone });
+  ({ id, revision, title, estimateMinutes, categoryId: categoryId ?? null, schedule: schedule ?? null,
+    deadline: deadline ?? null, deadlineZone: deadlineZone ?? null });
 
 function related(snapshot: PlanningSnapshot, changes: ReservationChange[], balances: TaskBalance[]) {
   const taskIds = new Set(balances.map(balance => balance.task.id));
